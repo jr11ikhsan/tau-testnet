@@ -166,6 +166,16 @@ RULE_CHANGE_KIND_REVOKE_PAYOUT = 9
 RULE_CHANGE_KIND_SET_STANDING = 10
 RULE_CHANGE_KIND_UPDATE_STANDING = 11
 RULE_CHANGE_KIND_CANCEL_STANDING = 12
+# Kind 16 (Bounty 01, G4): SET_GRANT_SHARED_CAP — setting or replacing a
+# funder's shared per-period draw ceiling over live holdings (grants).
+# A grant's terms were signed under the cap in force when the grant was
+# created, so changing the ceiling is a change to the rules that govern
+# the funder's money, judged by the account's rule-change guard exactly
+# as kinds 7..12 are: a direct transaction the guard blocks is refused,
+# and the change is filed as a rule-change request instead. Kinds 13..15
+# are deliberately skipped here: they are FIX 11's receive-route kinds
+# (SET/UPDATE/REMOVE_RECEIVE_ROUTE) on the bounty01-pr2-fix11 branch,
+# and numbering this kind 16 keeps the two branches merge-compatible.
 
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000

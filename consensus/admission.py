@@ -1641,6 +1641,19 @@ def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Opti
         ok, reason = _tip_standing_book(row).can_create(
             entry, tip_view.next_block_timestamp)
         return None if ok else reason
+    elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP:
+        # G4 D3: the grant book's own checks, as for the payout/standing
+        # kinds — a cap change installs exactly what the direct
+        # transaction would have installed, so it must pass the same
+        # gate at parking time, or the release would land a change the
+        # direct path refuses.
+        from consensus.approvals import payload_entry
+
+        entry = payload_entry(request.kind, request.rule_text, sender)
+        row = tip_view.get_shared_cap(sender)
+        ok, reason = _tip_shared_cap_book(row).can_set_shared_cap(
+            entry, tip_view.next_block_timestamp)
+        return None if ok else reason
     return None
 
 
@@ -2576,6 +2589,29 @@ def validate_create_grant_payload(
     return success({"grant_id": entry.grant_id.hex()})
 
 
+def _admission_standing_paid(pubkey: str, ts: int) -> str:
+    """i17 (standing-paid fact) for the admission-time draw-o5 ask (G4 D1).
+
+    Mirrors commands/sendtx.py's `_admission_standing_paid`: "1" when at
+    least one of the funder's standing authorizations has the period
+    containing `ts` recorded paid, else "0" — the same value block apply
+    feeds through `_standing_paid_current_period`, so a membership rule
+    judges the same fact on both paths. "0" when there is no standing
+    book (unit tests driving admission without a tip, or a chain with no
+    standing payments at all).
+    """
+    import chain_state
+
+    lm = getattr(chain_state, "_lifecycle_manager", None)
+    book = getattr(lm, "standing_payments", None)
+    if not isinstance(book, StandingPaymentBook):
+        return "0"
+    try:
+        return "1" if book.has_paid_period_containing(pubkey, ts) else "0"
+    except Exception:
+        return "0"
+
+
 def validate_draw_grant_payload(
     tx: Dict, tip_view: TipAdmissionView
 ) -> AdmissionResult:
@@ -2592,6 +2628,14 @@ def validate_draw_grant_payload(
     builder, the admission pool — mirroring the apply site's
     construction step for step; the declared form stays Tau-free, as
     before.
+
+    G4 D1: after the book's own verdict, the funder's CURRENT o5 clause
+    is asked on the draw as a transfer of the draw amount from the
+    funder to the beneficiary — the same gate as a transfer, the same
+    input map the transfer path feeds (sendtx.py), the admission pool.
+    A draw the funder's policy blocks is refused here, so admission and
+    apply agree on identical state; the refund is not a draw and is
+    never asked (it is the return to the funder, exempt by design).
     """
     try:
         grant_id, amount = parse_draw_grant(tx)
@@ -2634,6 +2678,52 @@ def validate_draw_grant_payload(
     if not decision.drawn:
         return format_error(f"draw_grant rejected: {decision.reason}")
 
+    # G4 D1: ask the funder's current o5 on the draw, as a transfer of
+    # the draw amount from the funder to the beneficiary. The input map
+    # is the transfer map (commands/sendtx.py) in the same key order:
+    # i1 amount, i2 funder's head balance (capped at MAX_TRANSFER_VALUE,
+    # the admission mirror of the parent snapshot apply feeds), i17 the
+    # standing-paid fact, i3/i4 the real pubkeys, i12 the funder, the
+    # approval slots emptied while active, i5 the advisory timestamp.
+    # No custom overrides: a draw's submitter is anyone, and the ask is
+    # judged on the transfer fields alone. No o5 clause registered
+    # means nothing to ask (clause_blocks returns not-blocked), so the
+    # old behaviour is preserved for unguarded funders.
+    funder = row["funder_pubkey"]
+    beneficiary = row["beneficiary_pubkey"]
+    values = {
+        1: str(amount),
+        2: str(max(0, min(tip_view.get_balance(funder),
+                          tau_defs.MAX_TRANSFER_VALUE))),
+        tau_defs.STANDING_PAID_STREAM_INDEX: _admission_standing_paid(
+            funder, ts),
+        3: "{ #x" + funder + " }:bv[384]",
+        4: "{ #x" + beneficiary + " }:bv[384]",
+    }
+    values[12] = "{ #x" + funder + " }:bv[384]"
+    if approval_slots_active(tip_view):
+        for slot in tau_defs.approval_slot_indices():
+            values[slot] = "0"
+    values[5] = str(ts)
+    import tau_admission
+    from consensus import sender_policy
+    from tau_speculation import SpeculationError, WorkerLost, WorkerTimeout
+
+    try:
+        blocked, detail = sender_policy.clause_blocks(
+            tip_view.clause_for(funder, tau_defs.USER_POLICY_STREAM_INDEX),
+            values, pool="admission", timeout=tau_admission.default_budget(),
+        )
+    except WorkerTimeout as exc:
+        raise tau_admission.AdmissionTimeout(str(exc)) from exc
+    except (WorkerLost, SpeculationError) as exc:
+        raise tau_admission.AdmissionUnavailable(str(exc)) from exc
+    if blocked:
+        return format_error(
+            "draw_grant rejected: the funder's o5 clause blocks the payment"
+            + (f" ({detail})" if detail else "")
+        )
+
     return success({
         "grant_id": grant_id.hex(),
         "beneficiary_pubkey": row["beneficiary_pubkey"],
@@ -2669,6 +2759,19 @@ def validate_set_grant_shared_cap_payload(
         entry, tip_view.next_block_timestamp)
     if not ok:
         return format_error(f"set_grant_shared_cap rejected: {reason}")
+
+    # G4 D3: setting or replacing the shared cap is a rule change
+    # (kind 16): the cap governs the draws of every live holding the
+    # funder signed under it, so the funder's rule-change guard judges
+    # it, exactly as it judges a payout or standing change. A direct
+    # transaction the guard blocks is refused here; the change is filed
+    # as a rule-change request instead.
+    refusal = _rule_change_refusal(
+        tip_view, entry.funder_pubkey,
+        tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP,
+    )
+    if refusal is not None:
+        return refusal
 
     return success({"cap_id": entry.cap_id.hex()})
 

@@ -318,8 +318,9 @@ def _standing_payment_book(lm) -> Optional[StandingPaymentBook]:
 
 def _guard_blocks_change(lm, sender, kind, timestamp, timeout):
     """(blocked, detail) from the sender's rule-change guard for one of the
-    payment-book changes (kinds 7..12, FIX 5B): the guard judges a payout
-    or standing change exactly as it judges a policy change."""
+    book changes (kinds 7..12 and 16 — payout, standing, grant shared
+    cap): the guard judges a book change exactly as it judges a policy
+    change."""
     offers = lm.rule_offers
     return sender_policy.rule_change_blocked(
         lambda who, idx: offers.accepted_clauses.get((who, idx)),
@@ -599,18 +600,22 @@ def _release_rule_changes(lm, height, timestamp, timeout) -> List[Tuple[str, str
     return events
 
 
-_PAYMENT_BOOK_KINDS = frozenset({
+_RULE_CHANGE_BOOK_KINDS = frozenset({
     tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
     tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
     tau_defs.RULE_CHANGE_KIND_REVOKE_PAYOUT,
     tau_defs.RULE_CHANGE_KIND_SET_STANDING,
     tau_defs.RULE_CHANGE_KIND_UPDATE_STANDING,
     tau_defs.RULE_CHANGE_KIND_CANCEL_STANDING,
+    # G4 D3: kind 16, the grant shared cap, releases through the same
+    # book-change writer as the payout and standing kinds.
+    tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP,
 })
 
 
-def _write_payment_book_change(lm, entry, height, timestamp) -> Optional[str]:
-    """Apply one payment-book rule change (kinds 7..12, FIX 5B) at release.
+def _write_book_change(lm, entry, height, timestamp) -> Optional[str]:
+    """Apply one book rule change (kinds 7..12 and 16 — payout, standing,
+    grant shared cap) at release.
 
     Every check runs before the first write, mirroring _write_rule_change.
     A payment change touches nothing else the account has, so unlike a
@@ -624,6 +629,22 @@ def _write_payment_book_change(lm, entry, height, timestamp) -> Optional[str]:
     sender = entry.sender_pubkey
     kind = entry.kind
     ts = int(timestamp or 0)
+    if kind == tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP:
+        # G4 D3: the grant book's own checks, exactly as the payout and
+        # standing branches below — the released change lands what the
+        # direct transaction would have landed.
+        book = _grant_book(lm)
+        if book is None:
+            return "the grant book is not available"
+        try:
+            new_entry = payload_entry(kind, entry.body, sender)
+        except ValueError as exc:
+            return str(exc)
+        ok, reason = book.can_set_shared_cap(new_entry, ts)
+        if not ok:
+            return reason
+        book.set_shared_cap(new_entry, ts)
+        return None
     if kind in (
         tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
         tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
@@ -707,8 +728,8 @@ def _write_rule_change(lm, rid, entry, height, timeout, *, timestamp=0) -> Optio
     approvals = lm.approval_requests
     sender = entry.sender_pubkey
     kind = entry.kind
-    if kind in _PAYMENT_BOOK_KINDS:
-        return _write_payment_book_change(lm, entry, height, timestamp)
+    if kind in _RULE_CHANGE_BOOK_KINDS:
+        return _write_book_change(lm, entry, height, timestamp)
     policy_key = (sender, tau_defs.USER_POLICY_STREAM_INDEX)
     guard_key = (sender, tau_defs.RULE_CHANGE_GUARD_INDEX)
 
@@ -3253,6 +3274,20 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 else:
                                     _, precondition = sp_book_now.can_create(
                                         sp_new, int(block_timestamp or 0))
+                        elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP:
+                            # G4 D3: the grant book's own checks — the
+                            # release-time mirror of admission's
+                            # precondition and of the direct transaction.
+                            from consensus.approvals import payload_entry as _payload_entry
+                            gr_book_now = _grant_book(lifecycle_mgr)
+                            if gr_book_now is None:
+                                precondition = "the grant book is not available"
+                            else:
+                                gr_new = _payload_entry(
+                                    request.kind, request.rule_text,
+                                    request.sender_pubkey)
+                                _, precondition = gr_book_now.can_set_shared_cap(
+                                    gr_new, int(block_timestamp or 0))
                         if precondition:
                             problem = (precondition, "rule_change_request_invalid")
                     if problem is not None:
@@ -4094,6 +4129,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 if accepted_in_block and not hard_reject:
                     gr_book = _lifecycle_for_write().grants
                     gr_ts = int(block_timestamp or 0)
+                    gr_guard_refused = False
                     if tx_type == TX_TYPE_CREATE_GRANT:
                         try:
                             gr_entry = parse_create_grant(tx)
@@ -4198,6 +4234,48 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         "" if gr_decision.drawn
                                         else gr_decision.reason
                                     )
+                                if not reason:
+                                    # G4 D1: the funder's CURRENT o5 is
+                                    # asked on every non-return draw, as a
+                                    # transfer of the draw amount from the
+                                    # funder to the beneficiary — the same
+                                    # gate as a transfer, built by the one
+                                    # transfer-input-map definition (i1
+                                    # amount, i2 the funder's parent
+                                    # balance, i17 the standing-paid fact,
+                                    # i3/i4/i12 the real pubkeys, the
+                                    # approval slots emptied while active,
+                                    # i5 the block timestamp; no custom
+                                    # overrides — a draw's submitter is
+                                    # anyone). A blocked draw settles
+                                    # nothing: the book records the draw
+                                    # only at the post-settlement site, so
+                                    # refusing here leaves no state behind.
+                                    # No o5 clause registered means nothing
+                                    # to ask (clause_blocks returns
+                                    # not-blocked). The refund sweep is
+                                    # not a draw and is never asked.
+                                    own_blocks, own_o5 = sender_policy.clause_blocks(
+                                        lifecycle_mgr.rule_offers.clause_for(
+                                            gr_entry.funder_pubkey,
+                                            tau_defs.USER_POLICY_STREAM_INDEX),
+                                        _transfer_input_map(
+                                            gr_entry.funder_pubkey,
+                                            gr_entry.beneficiary_pubkey,
+                                            gr_amount,
+                                            slot_values=_approval_slot_values(),
+                                            overrides={},
+                                        ),
+                                        pool="apply",
+                                        timeout=getattr(
+                                            _session, "request_budget", None),
+                                    )
+                                    if own_blocks:
+                                        reason = (
+                                            "the funder's o5 clause blocks "
+                                            "the payment"
+                                            + (f" ({own_o5})" if own_o5 else "")
+                                        )
                         if gr_id is None or reason:
                             tx_receipt["logs"].append(f"Grant draw ignored: {reason}")
                             tx_receipt["reason"] = "grant_not_drawn"
@@ -4232,9 +4310,30 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 reason = "sender is not the cap funder"
                             else:
                                 _, reason = gr_book.can_set_shared_cap(gr_cap, gr_ts)
+                                if not reason:
+                                    # G4 D3: setting or replacing the
+                                    # shared cap is a rule change (kind
+                                    # 16): the cap governs the draws of
+                                    # every live holding the funder signed
+                                    # under it, so the funder's
+                                    # rule-change guard judges it, exactly
+                                    # as it judges a payout or standing
+                                    # change. A blocked change settles
+                                    # nothing here; it is filed as a
+                                    # rule-change request instead.
+                                    guard_blocked, guard_detail = _guard_blocks_change(
+                                        _lifecycle_for_write(), gr_cap.funder_pubkey,
+                                        tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP,
+                                        gr_ts,
+                                        getattr(_session, "request_budget", None))
+                                    if guard_blocked:
+                                        reason = f"rule-change guard blocks: {guard_detail}"
+                                        gr_guard_refused = True
                         if gr_cap is None or reason:
                             tx_receipt["logs"].append(f"Grant shared cap ignored: {reason}")
-                            tx_receipt["reason"] = "grant_shared_cap_not_set"
+                            tx_receipt["reason"] = (
+                                RULE_CHANGE_NEEDS_APPROVAL_REASON if gr_guard_refused
+                                else "grant_shared_cap_not_set")
                             accepted_in_block = False
                         else:
                             pending_grant_shared_cap = gr_cap

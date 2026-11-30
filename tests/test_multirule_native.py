@@ -52,7 +52,7 @@ import pytest
 import tau_defs
 from consensus import sender_policy
 from consensus.approvals import RuleChangeRequest, payout_payload_text
-from consensus.engine import _write_payment_book_change
+from consensus.engine import _write_book_change
 from consensus.governance import ConsensusLifecycleManager
 from consensus.payout_rules import (
     FORM_TAU_RULE,
@@ -306,7 +306,7 @@ def test_guard_kinds_act_per_rule(real):
 
     # Kind 7 naming slot 3 installs there — and only there.
     new_rule = _rule(3, 700)
-    problem = _write_payment_book_change(
+    problem = _write_book_change(
         lm, _request(tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
                      text=payout_payload_text(new_rule)), 50, TS)
     assert problem is None
@@ -315,7 +315,7 @@ def test_guard_kinds_act_per_rule(real):
         assert book.get(OWNER, i).rule_id == ids_before[i]
 
     # Kind 7 naming an occupied slot is refused; the slot is untouched.
-    problem = _write_payment_book_change(
+    problem = _write_book_change(
         lm, _request(tau_defs.RULE_CHANGE_KIND_SET_PAYOUT,
                      text=payout_payload_text(_rule(1, 999))), 50, TS)
     assert problem is not None
@@ -323,7 +323,7 @@ def test_guard_kinds_act_per_rule(real):
 
     # Kind 8 naming slot 1 replaces slot 1 only.
     rule_1_v2 = _rule(1, 555, version=2)
-    problem = _write_payment_book_change(
+    problem = _write_book_change(
         lm, _request(tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
                      text=payout_payload_text(rule_1_v2)), 50, TS)
     assert problem is None
@@ -333,7 +333,7 @@ def test_guard_kinds_act_per_rule(real):
     assert book.get(OWNER, 3).rule_id == new_rule.rule_id
 
     # Kind 9 naming slot 2's rule id revokes slot 2 only.
-    problem = _write_payment_book_change(
+    problem = _write_book_change(
         lm, _request(tau_defs.RULE_CHANGE_KIND_REVOKE_PAYOUT,
                      offer_id=ids_before[2].hex()), 50, TS)
     assert problem is None
@@ -345,7 +345,7 @@ def test_guard_kinds_act_per_rule(real):
     # Kind 9 naming another owner's rule is refused, whoever sends it.
     foreign = _rule(0, 100, owner=OTHER_OWNER)
     book.install(foreign, TS)
-    problem = _write_payment_book_change(
+    problem = _write_book_change(
         lm, _request(tau_defs.RULE_CHANGE_KIND_REVOKE_PAYOUT,
                      offer_id=foreign.rule_id.hex()), 50, TS)
     assert problem is not None

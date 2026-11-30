@@ -80,6 +80,8 @@ KIND_NAMES = {
     tau_defs.RULE_CHANGE_KIND_SET_STANDING: "set_standing_payment",
     tau_defs.RULE_CHANGE_KIND_UPDATE_STANDING: "update_standing_payment",
     tau_defs.RULE_CHANGE_KIND_CANCEL_STANDING: "cancel_standing_payment",
+    # G4 D3: kind 16, the grant shared cap.
+    tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP: "set_grant_shared_cap",
 }
 
 

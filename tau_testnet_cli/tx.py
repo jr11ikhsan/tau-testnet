@@ -558,17 +558,21 @@ def build_rule_change_request_tx(
     """Construct a ``tx_type='rule_change_request'`` payload (without signature).
 
     Kinds 1, 4 and 6 carry the clause in ``rule_text``; kind 3 carries the exact
-    offered text and the offer id; kinds 7, 8, 10 and 11 carry the canonical
-    payload text of the payout rule / standing authorization they install;
-    kind 12 carries the id of the standing authorization it cancels in
+    offered text and the offer id; kinds 7, 8, 10, 11 and 16 carry the canonical
+    payload text of the payout rule / standing authorization / grant shared
+    cap they install; kind 12 carries the id of the standing authorization it cancels in
     ``offer_id``; kind 9 carries the id of the payout rule it revokes in
     ``offer_id`` (FIX 7 — optional: without it, the slot-0 rule); kinds 2
     and 5 carry neither. Zero approvers is valid: the time escape alone
     can release the request.
     """
-    if isinstance(kind, bool) or kind not in range(1, 13):
-        raise ValueError("kind must be 1..12")
-    has_body = kind in (1, 3, 4, 6, 7, 8, 10, 11)
+    # G4 D3: kind 16 is the grant shared cap
+    # (tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP). It is not
+    # contiguous with 1..12 — kinds 13-15 are FIX 11's receive-route
+    # kinds on the other branch — so it joins by name.
+    if isinstance(kind, bool) or (kind not in range(1, 13) and kind != 16):
+        raise ValueError("kind must be 1..12 or 16")
+    has_body = kind in (1, 3, 4, 6, 7, 8, 10, 11, 16)
     if has_body and not (isinstance(rule_text, str) and rule_text.strip()):
         raise ValueError("this kind needs a non-empty rule text")
     if not has_body and rule_text:

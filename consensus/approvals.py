@@ -591,6 +591,9 @@ _RULE_CHANGE_PAYLOAD_KINDS = frozenset({
     tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
     tau_defs.RULE_CHANGE_KIND_SET_STANDING,
     tau_defs.RULE_CHANGE_KIND_UPDATE_STANDING,
+    # G4 D3: kind 16 carries the shared-cap entry it installs, exactly
+    # as kinds 7/8/10/11 carry theirs.
+    tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP,
 })
 _RULE_CHANGE_BODY_KINDS = frozenset({
     tau_defs.RULE_CHANGE_KIND_SET_POLICY,
@@ -598,12 +601,17 @@ _RULE_CHANGE_BODY_KINDS = frozenset({
     tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
     # An update carries a new policy body, exactly as a set does.
     tau_defs.RULE_CHANGE_KIND_UPDATE_POLICY,
-    # Kinds 7/8/10/11 carry the payload of the entry they install.
+    # Kinds 7/8/10/11/16 carry the payload of the entry they install.
     *_RULE_CHANGE_PAYLOAD_KINDS,
 })
 _RULE_CHANGE_KINDS = frozenset(range(
     tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_CANCEL_STANDING + 1
-))
+)) | {
+    # G4 D3: the grant shared cap is a rule change too (kind 16). It is
+    # not contiguous with 1..12 — kinds 13-15 are FIX 11's receive-route
+    # kinds on the other branch — so it joins the set by name.
+    tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP,
+}
 
 
 def _canonical_json(obj: Any) -> str:
@@ -716,6 +724,38 @@ def standing_payload_text(entry) -> str:
     return _canonical_json(obj)
 
 
+def grant_shared_cap_payload_entry(text: str, sender_pubkey: str):
+    """The shared-cap entry a kind 16 body installs. Raises ValueError."""
+    from consensus.grants import (
+        GrantShapeError,
+        parse_set_grant_shared_cap,
+    )
+
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("the grant shared-cap payload is not a JSON object")
+    if not isinstance(payload, dict):
+        raise ValueError("the grant shared-cap payload is not a JSON object")
+    tx = dict(payload)
+    tx["sender_pubkey"] = sender_pubkey
+    try:
+        return parse_set_grant_shared_cap(tx)
+    except GrantShapeError as exc:
+        raise ValueError(str(exc))
+
+
+def grant_shared_cap_payload_text(entry) -> str:
+    """The canonical body text of a grant shared-cap entry (tx field names)."""
+    obj: Dict[str, Any] = {
+        "grant_shared_cap_amount": entry.cap_amount,
+        "grant_shared_cap_period_seconds": entry.period_seconds,
+        "grant_shared_cap_anchor_ts": entry.period_anchor_ts,
+        "grant_shared_cap_version": entry.version,
+    }
+    return _canonical_json(obj)
+
+
 def payload_entry(kind: int, text: str, sender_pubkey: str):
     """The book entry a payload kind's body installs. Raises ValueError."""
     if kind in (
@@ -723,6 +763,8 @@ def payload_entry(kind: int, text: str, sender_pubkey: str):
         tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
     ):
         return payout_payload_entry(text, sender_pubkey)
+    if kind == tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP:
+        return grant_shared_cap_payload_entry(text, sender_pubkey)
     return standing_payload_entry(text, sender_pubkey)
 
 
@@ -734,6 +776,8 @@ def payload_body(kind: int, text: str, sender_pubkey: str) -> str:
         tau_defs.RULE_CHANGE_KIND_UPDATE_PAYOUT,
     ):
         return payout_payload_text(entry)
+    if kind == tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP:
+        return grant_shared_cap_payload_text(entry)
     return standing_payload_text(entry)
 
 
@@ -759,7 +803,8 @@ def parse_rule_change_request_checked(
         if isinstance(val, bool) or not isinstance(val, int):
             return None, "kind, sequence_number and expire_at_height must be integers"
     if kind not in _RULE_CHANGE_KINDS:
-        return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_CANCEL_STANDING}"
+        return None, (f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_CANCEL_STANDING} "
+                      f"or {tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP}")
 
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
