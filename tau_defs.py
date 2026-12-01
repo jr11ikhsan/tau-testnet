@@ -176,6 +176,7 @@ RULE_CHANGE_KIND_CANCEL_STANDING = 12
 # are deliberately skipped here: they are FIX 11's receive-route kinds
 # (SET/UPDATE/REMOVE_RECEIVE_ROUTE) on the bounty01-pr2-fix11 branch,
 # and numbering this kind 16 keeps the two branches merge-compatible.
+RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP = 16
 
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000
