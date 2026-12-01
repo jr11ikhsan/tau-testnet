@@ -248,6 +248,13 @@ class _TipView(TipAdmissionView):
     def get_balance(self, pubkey):
         return self._chain.balances.get(pubkey, 0)
 
+    def clause_for(self, who, idx):
+        # No clause is registered in this harness: the funder has no o5,
+        # so the G4 draw ask finds nothing to judge. Without this the
+        # call falls through to the facade's DB-backed clause_for, whose
+        # connection is None here.
+        return None
+
 
 def _funded_chain():
     return _Chain({ALICE: 0, FUNDER: 100000, BOB: 0, EXECUTOR: 1000})

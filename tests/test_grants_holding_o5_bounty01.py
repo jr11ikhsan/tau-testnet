@@ -189,7 +189,10 @@ def test_draw_allowed_by_whitelist_o5_and_the_ask_feeds_the_transfer_map(
 
     def decide(inputs):
         seen.append(dict(inputs))
-        return "1" if inputs.get("i4") == "{ #x" + BOB + " }:bv[384]" else "0"
+        # The evaluator sees BARE input values: clause_blocks feeds the
+        # map through WorkerSession._bare, which strips the
+        # "{ #x.. }:bv[384]" literal wrapper, so i4 arrives as "#x" + hex.
+        return "1" if inputs.get("i4") == "#x" + BOB else "0"
 
     body = _whitelist_body(BOB)
     evaluators["apply"].set_verdict(body, decide)
@@ -204,9 +207,9 @@ def test_draw_allowed_by_whitelist_o5_and_the_ask_feeds_the_transfer_map(
     inputs = seen[0]
     assert inputs["i1"] == "500"
     assert inputs["i2"] == str(100000 - 5000 - FEE)
-    assert inputs["i3"] == "{ #x" + FUNDER + " }:bv[384]"
-    assert inputs["i4"] == "{ #x" + BOB + " }:bv[384]"
-    assert inputs["i12"] == "{ #x" + FUNDER + " }:bv[384]"
+    assert inputs["i3"] == "#x" + FUNDER
+    assert inputs["i4"] == "#x" + BOB
+    assert inputs["i12"] == "#x" + FUNDER
     assert inputs["i5"] == str(DEC1 + 10)
     assert inputs["i17"] == "0"
     assert all(inputs.get(f"i{s}") == "0"
@@ -220,7 +223,7 @@ def test_whitelist_o5_blocks_a_draw_to_another_beneficiary(evaluators):
 
     def decide(inputs):
         seen.append(dict(inputs))
-        return "1" if inputs.get("i4") == "{ #x" + BOB + " }:bv[384]" else "0"
+        return "1" if inputs.get("i4") == "#x" + BOB else "0"
 
     body = _whitelist_body(BOB)
     evaluators["apply"].set_verdict(body, decide)
@@ -233,7 +236,7 @@ def test_whitelist_o5_blocks_a_draw_to_another_beneficiary(evaluators):
     assert chain.balances[CAROL] == 0
     assert _book(chain).accounting(grant_id)["drawn"] == 0
     assert len(seen) == 1
-    assert seen[0]["i4"] == "{ #x" + CAROL + " }:bv[384]"
+    assert seen[0]["i4"] == "#x" + CAROL
 
 
 # --- D1 at admission ---------------------------------------------------------------
@@ -255,8 +258,8 @@ def test_draw_admission_refuses_when_funder_o5_blocks(evaluators, _no_chain_lm):
     inputs = calls[0][1]
     assert inputs["i1"] == "500"
     assert inputs["i2"] == "100000"
-    assert inputs["i3"] == "{ #x" + FUNDER + " }:bv[384]"
-    assert inputs["i4"] == "{ #x" + BOB + " }:bv[384]"
+    assert inputs["i3"] == "#x" + FUNDER
+    assert inputs["i4"] == "#x" + BOB
     assert inputs["i5"] == str(DEC1 + 10)
     assert inputs["i17"] == "0"
 

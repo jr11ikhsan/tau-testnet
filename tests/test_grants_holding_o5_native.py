@@ -78,8 +78,23 @@ DAY = 86_400
 KIND_SET_GUARD = tau_defs.RULE_CHANGE_KIND_SET_GUARD
 KIND_SET_GRANT_SHARED_CAP = tau_defs.RULE_CHANGE_KIND_SET_GRANT_SHARED_CAP
 
-O5_BLOCK_ALL_RULE = "always ( o5[t]:bv[24] = { #x000000 }:bv[24] )."
-O5_ALLOW_ALL_RULE = "always ( o5[t]:bv[24] = { #x000001 }:bv[24] )."
+# The real node rejects a clause that reads no input stream ("clause
+# cannot be evaluated: it reads no input stream"), so a constant o5 is
+# written as a conditional on i1, the draw amount — the exact "all" /
+# "none" shapes test_rule_change_guard_native.py proves natively. Every
+# draw that reaches the ask carries i1 > 0 (the book refuses a 0 draw
+# first), so the verdict is constant for draws: block-all always 0,
+# allow-all always 1.
+O5_BLOCK_ALL_RULE = (
+    "always ( ((i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
+    "(o5[t]:bv[24] = { #x000000 }:bv[24]) : "
+    "(o5[t]:bv[24] = { #x000001 }:bv[24])) )."
+)
+O5_ALLOW_ALL_RULE = (
+    "always ( ((i1[t]:bv[24] > { #x000000 }:bv[24]) ? "
+    "(o5[t]:bv[24] = { #x000001 }:bv[24]) : "
+    "(o5[t]:bv[24] = { #x000000 }:bv[24])) )."
+)
 O5_WHITELIST_BOB_RULE = (
     "always ( ((i4[t]:bv[384] = { #x" + BENEFICIARY + " }:bv[384]) ? "
     "(o5[t]:bv[24] = { #x000001 }:bv[24]) : "
@@ -311,6 +326,9 @@ class TestGrantsHoldingO5Native(_NativeBase):
         self._install_o5(O5_WHITELIST_BOB_RULE)
 
         # Carol's draw is refused at admission and at inclusion.
+        # (Carol is also the draw submitter, seeded with 1000 in setUp,
+        # so "refused" means her balance is UNCHANGED, not 0.)
+        carol_before = chain_state._balances.get(CAROL_BENEFICIARY, 0)
         res = sendtx.queue_transaction(
             self._draw_tx(live_carol.grant_id), propagate=False)
         self.assertFalse(res["ok"], f"non-whitelisted draw admitted: {res}")
@@ -319,7 +337,7 @@ class TestGrantsHoldingO5Native(_NativeBase):
         self.assertFalse(self._included(forced),
                          "inclusion let through a non-whitelisted draw")
         self.assertEqual(
-            chain_state._balances.get(CAROL_BENEFICIARY, 0), 0)
+            chain_state._balances.get(CAROL_BENEFICIARY, 0), carol_before)
 
         # Bob's draw settles under the same whitelist.
         before = chain_state._balances.get(BENEFICIARY, 0)

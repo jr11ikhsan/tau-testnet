@@ -459,6 +459,14 @@ class _TipView(TipAdmissionView):
     def get_balance(self, pubkey):
         return self._balances.get(pubkey, 0)
 
+    def clause_for(self, who, idx):
+        # No clause is registered in this harness: the funder has no o5
+        # and no rule-change guard, so the G4 asks (draw o5, kind-16
+        # guard) find nothing to judge. Without this the call falls
+        # through to the facade's DB-backed clause_for, whose connection
+        # is None here.
+        return None
+
 
 def test_grant_view_readable_via_the_facade():
     chain, grant_id = _created_chain()

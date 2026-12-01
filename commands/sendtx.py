@@ -31,6 +31,7 @@ from consensus.payout_rules import PAYOUT_RULE_TX_TYPES
 from consensus.receive_routes import RECEIVE_ROUTE_TX_TYPES
 from consensus.standing_payments import STANDING_PAYMENT_TX_TYPES, StandingPaymentBook
 from consensus.approvals import (
+    _RULE_CHANGE_PAYLOAD_KINDS,
     APPROVAL_TX_TYPES,
     approval_slots_active,
     RULE_CHANGE_TX_TYPES,
@@ -1061,7 +1062,14 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
 
         elif tx_type == TX_TYPE_RULE_CHANGE_REQUEST:
             clause_body = (admission_eval.data or {}).get("clause_body")
-            if clause_body:
+            # Payload kinds (7/8/10/11/16) carry the canonical JSON text of
+            # the entry they install, not a Tau clause: building it as a
+            # clause always fails ("Invalid formula..."). Their bodies are
+            # already validated canonically by
+            # parse_rule_change_request_checked in admission, so the Tau
+            # build check below applies only to clause kinds (1/3/4/6).
+            kind = (admission_eval.data or {}).get("kind")
+            if clause_body and kind not in _RULE_CHANGE_PAYLOAD_KINDS:
                 refusal = _clause_build_refusal(clause_body, admission_tau.budget)
                 if refusal is not None:
                     return refusal
