@@ -101,8 +101,21 @@ def _guard_text(approver_pubkey, slot=18):
 
 
 def _policy_text(value):
-    """An o5 policy writing one distinguishable constant."""
-    return "always ( o5[t]:bv[24] = { #x%06x }:bv[24] )." % value
+    """An o5 policy, one distinguishable revision per value.
+
+    Reads i1 because the policy worker refuses a clause that reads no input
+    stream ("clause cannot be evaluated: it reads no input stream") -- the
+    shape is the one upstream's own native lifecycle test uses
+    (tests/test_apply_lifecycle_branch_native.py: NEW_BODY). The version
+    marker is the i1 threshold, so each revision has a distinct stored text;
+    the output is o5=1 (allow) whenever the guard fires and absent
+    otherwise, so an installed policy never blocks the sender's later
+    transactions (o5=0 is the engine's BLOCK value).
+    """
+    return (
+        "always ( ( i1[t]:bv[24] > { #x%06x }:bv[24] ) -> "
+        "( o5[t]:bv[24] = { #x000001 }:bv[24] ) )." % value
+    )
 
 
 def _body(text):
