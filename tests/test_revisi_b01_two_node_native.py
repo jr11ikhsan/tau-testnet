@@ -53,22 +53,32 @@ child-process shape and the scenario numbers follow our own
 own `test_retractable_reorg.py`.
 """
 
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
 from bls_keys import SK_ALICE, SK_CAROL, pubkey_hex
 from chain_state import GENESIS_BALANCE
 from revisi_b01_texts import TEXT_A, TEXT_R, TEXT_S, TEXT_W, TEXT_Y
 from test_reorg_deep_chain import _signed_tx, _tx
-from test_reserved_output_native import requires_native
+from test_reserved_output_native import _child_env, requires_native
 from test_retractable_reorg import RetractableReorgTestCase
 from test_revisi_b01_rules_native import (
     ALICE,
     BOB,
     CAROL,
     DANA,
+    REPO_ROOT,
+    SENTINEL,
     T2_DEC,
     T9_DEC,
     T20_DEC,
     T25_NOV,
     T28_DEC,
+    _num,
     _packet,
     _r_inputs,
     _rec,
@@ -386,6 +396,87 @@ def test_revisi_b01_two_node_composition_native(tmp_path):
     assert r.free[M_ALICE] + r.free[M_BOB] == 700
 
 
+# --- File-based child runner (for the 200-step queue) ----------------------
+# The shared `_step` passes scenarios through the SCENARIOS env var.
+# 200 full §2 records as JSON exceed Linux MAX_ARG_STRLEN (128 KiB per
+# env string): the child fails to spawn with
+# `OSError: [Errno 7] Argument list too long` (CI run 47118391660 — a
+# harness bug, not a design finding; the engine never started). This
+# variant is the same child body, except scenarios travel via a file.
+
+_CHILD_BODY_FILE = r'''
+import json, os, sys, tempfile
+
+SENTINEL = "REVISI_B01_RESULT "
+
+def emit(obj):
+    print("\n" + SENTINEL + json.dumps(obj))
+    sys.stdout.flush()
+    os._exit(0)
+
+import tau_native
+
+spec = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
+spec.write(os.environ["RULE_TEXT"] + "\n")
+spec.close()
+try:
+    iface = tau_native.TauInterface(spec.name)
+except Exception as exc:
+    emit({"error": "interface: " + repr(exc)})
+
+with open(os.environ["SCENARIOS_FILE"]) as fh:
+    scenarios = json.load(fh)
+out = {"path": "bare", "steps": []}
+try:
+    for sc in scenarios:
+        res = iface.communicate_multi(input_stream_values=sc["inputs"])
+        out["steps"].append({
+            "name": sc["name"],
+            "outputs": {str(k): str(v) for k, v in (res or {}).items()},
+        })
+except Exception as exc:
+    emit({"error": "step: " + repr(exc), "partial": out})
+emit(out)
+'''
+
+
+def _step_file(tmp_path, name, rule_text, scenarios):
+    """Like `_step`, but scenarios travel via a file (see above)."""
+    script = tmp_path / (name + ".py")
+    script.write_text(_CHILD_BODY_FILE)
+    data = tmp_path / (name + ".json")
+    data.write_text(json.dumps(scenarios))
+    env = _child_env()
+    env["RULE_TEXT"] = rule_text
+    env["SCENARIOS_FILE"] = str(data)
+    env["TAU_ENV"] = "test"
+    env["TAU_FORCE_TEST"] = "0"
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True, text=True, env=env, cwd=REPO_ROOT, timeout=600,
+    )
+    for line in proc.stdout.splitlines():
+        if line.startswith(SENTINEL):
+            out = json.loads(line[len(SENTINEL):])
+            assert "error" not in out, out
+            got = {}
+            for step in out["steps"]:
+                packet = {}
+                for idx in range(200, 208):
+                    raw = step["outputs"].get(
+                        idx, step["outputs"].get(str(idx)))
+                    assert raw is not None, (
+                        step["name"], f"o{idx} missing", step["outputs"])
+                    packet[idx] = _num(raw)
+                got[step["name"]] = packet
+            return got
+    pytest.fail(
+        f"child {name} produced no result (rc={proc.returncode})\n"
+        f"--- stdout ---\n{proc.stdout[-3000:]}\n"
+        f"--- stderr ---\n{proc.stderr[-3000:]}"
+    )
+
+
 # --- Stage-3 extended: the 200-wake queue ------------------------------------
 
 @requires_native
@@ -396,13 +487,16 @@ def test_revisi_b01_two_node_queue_200_wakes_native(tmp_path):
     step is deterministic at queue scale. The drain arithmetic (13
     blocks: 16 wakes x 12 + 8) is pinned by the mock test below; the
     sweep driver that would execute it in the node does not exist yet.
+    Scenarios travel via a file (`_step_file`): the env-var runner
+    cannot spawn a child with 200 full records (Errno 7, run
+    47118391660).
     """
     scenarios = [
         {"name": f"w-clock-{n:03d}", "inputs": _w_inputs(
             T20_DEC, ALICE, 0, 160, 120, 2, cause=3)}
         for n in range(200)
     ]
-    got = _step(tmp_path, "twonode_W_queue200", TEXT_W, scenarios)
+    got = _step_file(tmp_path, "twonode_W_queue200", TEXT_W, scenarios)
     assert len(got) == 200
     expected = _packet(160, _addr(CAROL), 0, reg0=120, reg1=2, close=1)
     assert set(map(tuple, (tuple(sorted(p.items())) for p in got.values()))) == {
