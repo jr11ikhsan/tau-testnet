@@ -56,17 +56,34 @@ _REFUSE = (
 )
 
 
-def _slot_ok(tag, param_a, party):
-    """A slot carrying an allow-list (tag 5) or floor (tag 6) entry passes
-    exactly when the entry is absent (tag 0), the origin matches a listed
-    party, or the amount clears the floor. Any other tag fails."""
+def _slot_vf(tag, param_a):
+    """A slot's tag is one this text reads (0, 5, or 6), and a floor
+    entry's amount clears its floor. Tag 5 passes validity here: the
+    allow-list match is NOT checked per slot — it is the separate
+    global ALLOW check below. (An earlier draft checked the origin
+    per slot, which wrongly required the origin to match EVERY listed
+    party; the origin need match only one.)"""
     return (
         f"((i{tag}[t]:bv[16] = {{ 0 }}:bv[16]) || "
-        f"((i{tag}[t]:bv[16] = {{ 5 }}:bv[16]) && "
-        f"(i201[t]:bv[384] = i{party}[t]:bv[384])) || "
+        f"(i{tag}[t]:bv[16] = {{ 5 }}:bv[16]) || "
         f"((i{tag}[t]:bv[16] = {{ 6 }}:bv[16]) && "
         f"(i202[t]:bv[24] >= i{param_a}[t]:bv[24])))"
     )
+
+
+# The allow-list, globally: either no tag-5 entry is installed anywhere,
+# or the origin equals the party of (at least) one installed tag-5 entry.
+_ALLOW = (
+    "(((i209[t]:bv[16] != { 5 }:bv[16]) && "
+    "(i214[t]:bv[16] != { 5 }:bv[16]) && "
+    "(i219[t]:bv[16] != { 5 }:bv[16])) || "
+    "((i209[t]:bv[16] = { 5 }:bv[16]) && "
+    "(i201[t]:bv[384] = i213[t]:bv[384])) || "
+    "((i214[t]:bv[16] = { 5 }:bv[16]) && "
+    "(i201[t]:bv[384] = i218[t]:bv[384])) || "
+    "((i219[t]:bv[16] = { 5 }:bv[16]) && "
+    "(i201[t]:bv[384] = i223[t]:bv[384])))"
+)
 
 
 # Slot 3 carries the hold entry (tag 3 uncapped, tag 7 capped) or nothing.
@@ -115,9 +132,10 @@ TEXT_C = (
     "(i200[t]:bv[8] = { 1 }:bv[8]) ? ( "
     "(i205[t]:bv[8] = { 0 }:bv[8]) ? ( " + _NOOP + " ) : ( "
     "((i207[t]:bv[8] = { 1 }:bv[8]) && (i206[t]:bv[8] = { 0 }:bv[8]) && "
-    + _slot_ok(209, 210, 213) + " && "
-    + _slot_ok(214, 215, 218) + " && "
-    + _slot_ok(219, 220, 223) + " && "
+    + _slot_vf(209, 210) + " && "
+    + _slot_vf(214, 215) + " && "
+    + _slot_vf(219, 220) + " && "
+    + _ALLOW + " && "
     + _SLOT3_OK + ") ? ( "
     + _HOLD_DISPATCH + " "
     ") : ( " + _REFUSE + " ) "

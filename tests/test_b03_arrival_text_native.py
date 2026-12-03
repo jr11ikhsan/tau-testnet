@@ -216,12 +216,15 @@ def test_arrival_controls_text(tmp_path):
          "inputs": _c_inputs(600, CAROL, slot3_tag=3)},
         {"name": "arrival-floor-in-slot0",
          "inputs": _c_inputs(99, CAROL, presented=1, slot0_tag=6,
-                              slot0_party=0, slot1_tag=0, slot2_tag=0,
+                              slot0_party="0" * 96, slot1_tag=0, slot2_tag=0,
                               slot3_tag=0)},
         {"name": "arrival-floor-in-slot0-boundary",
          "inputs": _c_inputs(100, CAROL, presented=1, slot0_tag=6,
-                              slot0_party=0, slot1_tag=0, slot2_tag=0,
+                              slot0_party="0" * 96, slot1_tag=0, slot2_tag=0,
                               slot3_tag=0)},
+        {"name": "arrival-third-origin-listed",
+         "inputs": _c_inputs(1000, DANA, slot2_tag=5, slot2_party=DANA,
+                              floor=0)},
         {"name": "arrival-zero-amount-listed",
          "inputs": _c_inputs(0, CAROL, presented=1, slot1_tag=0,
                               slot2_tag=0, slot3_tag=0)},
@@ -263,6 +266,7 @@ def test_arrival_controls_text(tmp_path):
         0, _addr(ALICE), 0, refuse=1)
     assert got["arrival-floor-in-slot0-boundary"] == _packet(
         0, _addr(ALICE), 0)
+    assert got["arrival-third-origin-listed"] == _packet(50, _addr(DANA), 3)
     assert got["arrival-zero-amount-listed"] == _packet(0, _addr(ALICE), 0)
     assert got["send-cause-is-noop"] == _packet(0, _addr(ALICE), 0)
     # i2-independence: the sender's balance never changes the decision.
