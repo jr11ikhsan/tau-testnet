@@ -42,6 +42,7 @@ import json
 import os
 import pathlib
 import random
+import sys
 import types
 
 import pytest
@@ -671,12 +672,14 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database, tmp_path)
         finally:
             h1.dispose()
         # Height 2 (prefix after R2): 3 and 9, not 7. Each height
-        # describes its own height.
+        # describes its own height. (h2's state is captured BEFORE its
+        # dispose: a closed worker refuses state() -- WorkerLost.)
         h2 = _replay_prefix(entries[:2], fps[:2], plan)
         try:
-            assert _probe_rows(h2) == {26: 3, 27: 9, 28: None}
-            anchor2 = (entries[1].link, entries[1].seq,
-                       _spec_state(h2)[0])
+            rows_h2 = _probe_rows(h2)
+            assert rows_h2 == {26: 3, 27: 9, 28: None}
+            rev_h2, tp_h2 = _spec_state(h2)
+            anchor2 = (entries[1].link, entries[1].seq, rev_h2)
         finally:
             h2.dispose()
         assert anchor1 != anchor2
@@ -684,9 +687,9 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database, tmp_path)
         # Height 3 (after the STEP): same state as height 2, time advanced.
         h3 = _replay_prefix(entries[:3], fps[:3], plan)
         try:
-            assert _spec_state(h3)[0] == _spec_state(h2)[0]
-            assert _probe_rows(h3) == _probe_rows(h2)
-            assert _spec_state(h3)[1] >= _spec_state(h2)[1]
+            assert _spec_state(h3)[0] == rev_h2
+            assert _probe_rows(h3) == rows_h2
+            assert _spec_state(h3)[1] >= tp_h2
         finally:
             h3.dispose()
         # Text half (child TauInterface): height 1 text has 7 and 9,
