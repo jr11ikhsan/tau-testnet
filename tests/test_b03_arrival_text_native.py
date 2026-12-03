@@ -169,14 +169,15 @@ def _rec(values):
 
 def _c_inputs(amount, origin, *, cause=1, presented=4, admiss=1,
               trunc=0, slot0_tag=5, slot0_party=CAROL, slot1_tag=5,
-              slot1_party=BOB, slot2_tag=6, floor=100, slot3_tag=7,
+              slot1_party=BOB, slot2_tag=6, slot2_party="0" * 96,
+              floor=100, slot3_tag=7,
               cap=50, slot3_party=DANA, balance=5000, now=T25_NOV):
     return _rec({
         200: cause, 201: origin, 202: amount, 205: presented,
         206: trunc, 207: admiss,
         209: slot0_tag, 210: 0, 213: slot0_party,
         214: slot1_tag, 215: 0, 218: slot1_party,
-        219: slot2_tag, 220: floor, 223: 0,
+        219: slot2_tag, 220: floor, 223: slot2_party,
         224: slot3_tag, 225: cap, 228: slot3_party,
         231: ALICE, 233: ALICE, 2: balance, 5: now})
 
