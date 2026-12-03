@@ -299,9 +299,15 @@ def _status_test_side(unit_text, effective_text):
     import re
 
     def _norm(text):
-        return " ".join(str(text).split())
+        # MEASURED (run 47133135645): get_current_spec() normalises bv
+        # literals to DECIMAL ("{ 3 }:bv[24]"), while rule texts use hex
+        # ("{ #x000003 }:bv[24]"). Canonicalise hex literals to decimal
+        # before comparing, and match either form when extracting.
+        text = re.sub(r"#x([0-9a-fA-F]+)",
+                      lambda m: str(int(m.group(1), 16)), str(text))
+        return " ".join(text.split())
 
-    conjuncts = re.findall(r"o\d+\[t\]:bv\[24\] = \{ #[x0-9a-f]+ \}:bv\[24\]",
+    conjuncts = re.findall(r"o\d+\[t\]:bv\[24\] = \{ (?:#[x0-9a-f]+|\d+) \}:bv\[24\]",
                            _norm(unit_text))
     if not conjuncts:
         return "unknown"
@@ -361,9 +367,11 @@ def test_displacement_probe_two_nodes_and_full_replay(temp_database, tmp_path):
     child_c = _run_spec_child(tmp_path, "b02-n1-c", rules, probes)
     spec = child_a["spec"]
     assert child_b["spec"] == spec and child_c["spec"] == spec
-    assert "#x000003" in spec, f"effective text lost o26=3: {spec!r}"
-    assert "#x000009" in spec, f"effective text lost o27=9: {spec!r}"
-    assert "#x000007" not in spec, f"displaced o26=7 still in text: {spec!r}"
+    # The engine's get_current_spec() renders bv literals DECIMAL
+    # (measured run 47133135645), not the hex of the rule texts.
+    assert "{ 3 }:bv[24]" in spec, f"effective text lost o26=3: {spec!r}"
+    assert "{ 9 }:bv[24]" in spec, f"effective text lost o27=9: {spec!r}"
+    assert "{ 7 }:bv[24]" not in spec, f"displaced o26=7 still in text: {spec!r}"
     # The child's probe rows tie the text to the journal sessions' rows.
     assert _num(child_a["rows"][0].get("26")) == 3
     assert _num(child_a["rows"][0].get("27")) == 9
@@ -696,13 +704,14 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database, tmp_path)
             h3.dispose()
         # Text half (child TauInterface): height 1 text has 7 and 9,
         # height 2 text has 3 and 9 -- each height's own text.
+        # (Decimal literals: get_current_spec() normalises bv literals.)
         text1 = _run_spec_child(tmp_path, "b02-n4-h1", [R_DISPLACE_1],
                                 [{"1": "1"}])
         text2 = _run_spec_child(tmp_path, "b02-n4-h2", rules, [{"1": "1"}])
-        assert "#x000007" in text1["spec"] and "#x000009" in text1["spec"]
-        assert "#x000003" not in text1["spec"]
-        assert "#x000003" in text2["spec"] and "#x000009" in text2["spec"]
-        assert "#x000007" not in text2["spec"]
+        assert "{ 7 }:bv[24]" in text1["spec"] and "{ 9 }:bv[24]" in text1["spec"]
+        assert "{ 3 }:bv[24]" not in text1["spec"]
+        assert "{ 3 }:bv[24]" in text2["spec"] and "{ 9 }:bv[24]" in text2["spec"]
+        assert "{ 7 }:bv[24]" not in text2["spec"]
     finally:
         live.dispose()
 
