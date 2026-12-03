@@ -196,6 +196,11 @@ class Model:
                                    or action["slot"] != 0
                                    or action["close"] == 1):
             return "BadCreated"
+        # §5: the arrival-pay refusal is judged before the amount check —
+        # on an arrival step the pay leg is funded by the arriving
+        # transfer, not by the recipient's own balance.
+        if cause == "arrival" and action["slot"] == 0 and action["amount"] != 0:
+            return "BadArrivalPay"
         src_amount = self._source_amount(source)
         if action["amount"] > src_amount:
             return "BadAmount"
@@ -215,8 +220,6 @@ class Model:
                 return "HoldLimit"
             if action["address"] == 0:
                 return "BadAddress"
-        if cause == "arrival" and action["slot"] == 0 and action["amount"] != 0:
-            return "BadArrivalPay"
         if action["close"] == 1:
             if source[0] != "holding":
                 return "BadClose"
@@ -304,6 +307,8 @@ def test_composition_split_allowance_royalty_refund():
     assert m.apply_step(("slot", CAROL), _hold(ALICE, 400, 2), "send",
                         CAROL, CAROL) == "Ok"
     m.free[ALICE] += 600  # send default remainder
+    assert m.free[CAROL] == 600  # 1,000 − 400 held; remainder not yet paid
+    m.free[CAROL] -= 600  # send default remainder leaves Carol
     assert m.free[CAROL] == 0
     # Arrival step at Alice (Text A): hold 60 under slot 3 for Dana;
     # remainder 540 to Alice's free balance.

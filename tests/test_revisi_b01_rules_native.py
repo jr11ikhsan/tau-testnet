@@ -380,10 +380,16 @@ def _cli_answer(cli, formula):
 
 @requires_native
 def test_install_check_lists_via_tau_cli(tmp_path):
-    """Run `realizable` + a load-bearing subset of the §8 `valid` lists
+    """Run `realizable` + the full §8 `valid` lists (all 25 statements)
     on the pinned-engine CLI. Probe-gated: the CLI must answer a
     trivially true and a trivially false probe differently, or this
-    test skips (open gap 2) instead of failing.
+    test skips (open gap 2) instead of failing. Run 47014911305 answered
+    the first 13 checks 11/13: A2 and W1 came back F, which exposed
+    under-gated hypotheses in the draft — fixed in §8 (A2 carries the
+    `i205 >= 1` gate; W1/W2 carry the node invariant `i212 <= i210`;
+    R1/R3/R5 carry their branch exclusions). This run checks the fixed
+    lists in full, including the four disjunctive statements (S4/S5/A4/A5,
+    `||` as used in test_rule_fragment_native.py).
     """
     clis = _find_tau_cli()
     if not clis:
@@ -413,6 +419,8 @@ def test_install_check_lists_via_tau_cli(tmp_path):
         checks.append(("realizable-" + text[:12],
                        f"realizable always ( {body(text)} )."))
     checks += [
+        ("S1", valid(TEXT_S, "{ 1 }:bv[8] = { 1 }:bv[8]",
+                     "o200[t]:bv[24] <= i202[t]:bv[24]")),
         ("S2", valid(TEXT_S,
                      "(i200[t]:bv[8] = { 5 }:bv[8]) && "
                      "(i202[t]:bv[24] < { 8388608 }:bv[24])",
@@ -421,36 +429,112 @@ def test_install_check_lists_via_tau_cli(tmp_path):
                      "o200[t]:bv[24] * { 5 }:bv[24]) < { 10 }:bv[24])")),
         ("S2b", valid(TEXT_S, "i200[t]:bv[8] = { 5 }:bv[8]",
                       "o200[t]:bv[24] <= i202[t]:bv[24]")),
+        ("S3", valid(TEXT_S, "i200[t]:bv[8] != { 5 }:bv[8]",
+                     "o200[t]:bv[24] = { 0 }:bv[24]")),
+        ("S4", valid(TEXT_S, "{ 1 }:bv[8] = { 1 }:bv[8]",
+                     "(o202[t]:bv[16] = { 0 }:bv[16]) || "
+                     "(o202[t]:bv[16] = { 2 }:bv[16])")),
+        ("S5", valid(TEXT_S, "{ 1 }:bv[8] = { 1 }:bv[8]",
+                     "(o201[t]:bv[384] = i233[t]:bv[384]) || "
+                     "(o201[t]:bv[384] = i231[t]:bv[384])")),
+        ("A1", valid(TEXT_A, "i200[t]:bv[8] = { 1 }:bv[8]",
+                     "o200[t]:bv[24] <= i202[t]:bv[24]")),
         ("A2", valid(TEXT_A,
                      "(i200[t]:bv[8] = { 1 }:bv[8]) && "
+                     "(i205[t]:bv[8] >= { 1 }:bv[8]) && "
                      "(i202[t]:bv[24] < { 8388608 }:bv[24])",
                      "(o200[t]:bv[24] * { 10 }:bv[24] <= i202[t]:bv[24]) && "
                      "((i202[t]:bv[24] - o200[t]:bv[24] * { 10 }:bv[24]) "
                      "< { 10 }:bv[24])")),
         ("A2b", valid(TEXT_A, "i200[t]:bv[8] = { 1 }:bv[8]",
                       "o200[t]:bv[24] <= i202[t]:bv[24]")),
+        ("A3", valid(TEXT_A, "i200[t]:bv[8] != { 1 }:bv[8]",
+                     "o200[t]:bv[24] = { 0 }:bv[24]")),
+        ("A4", valid(TEXT_A, "{ 1 }:bv[8] = { 1 }:bv[8]",
+                     "(o202[t]:bv[16] = { 0 }:bv[16]) || "
+                     "(o202[t]:bv[16] = { 3 }:bv[16])")),
+        ("A5", valid(TEXT_A, "{ 1 }:bv[8] = { 1 }:bv[8]",
+                     "(o201[t]:bv[384] = i213[t]:bv[384]) || "
+                     "(o201[t]:bv[384] = i231[t]:bv[384])")),
         ("W1", valid(TEXT_W,
                      "(i200[t]:bv[8] = { 2 }:bv[8]) && "
-                     "(o200[t]:bv[24] > { 0 }:bv[24])",
+                     "(o200[t]:bv[24] > { 0 }:bv[24]) && "
+                     "(i212[t]:bv[24] <= i210[t]:bv[24])",
                      "o200[t]:bv[24] <= i210[t]:bv[24]")),
+        ("W2", valid(TEXT_W,
+                     "(i200[t]:bv[8] = { 2 }:bv[8]) && "
+                     "(o200[t]:bv[24] > { 0 }:bv[24]) && "
+                     "(o204[t]:bv[64] = i230[t]:bv[64]) && "
+                     "(i212[t]:bv[24] <= i210[t]:bv[24])",
+                     "(o203[t]:bv[24] <= i210[t]:bv[24]) && "
+                     "((o203[t]:bv[24] - i212[t]:bv[24]) = "
+                     "o200[t]:bv[24]) && "
+                     "(o203[t]:bv[24] >= i212[t]:bv[24])")),
+        ("W3", valid(TEXT_W,
+                     "(i200[t]:bv[8] = { 2 }:bv[8]) && "
+                     "(o200[t]:bv[24] > { 0 }:bv[24])",
+                     "(i232[t]:bv[384] = i213[t]:bv[384]) && "
+                     "(o201[t]:bv[384] = i213[t]:bv[384])")),
+        ("W4", valid(TEXT_W,
+                     "(i200[t]:bv[8] = { 2 }:bv[8]) && "
+                     "(o200[t]:bv[24] > { 0 }:bv[24])",
+                     "(i5[t]:bv[64] >= i221[t]:bv[64]) && "
+                     "(i5[t]:bv[64] < i216[t]:bv[64])")),
         ("W5", valid(TEXT_W,
                      "(i200[t]:bv[8] = { 3 }:bv[8]) && "
                      "(i5[t]:bv[64] >= i216[t]:bv[64])",
                      "(o200[t]:bv[24] = i2[t]:bv[24]) && "
                      "(o201[t]:bv[384] = i201[t]:bv[384]) && "
                      "(o206[t]:bv[8] = { 1 }:bv[8])")),
+        ("W6", valid(TEXT_W,
+                     "(i200[t]:bv[8] != { 2 }:bv[8]) && "
+                     "(i200[t]:bv[8] != { 3 }:bv[8]) && "
+                     "(i200[t]:bv[8] != { 4 }:bv[8])",
+                     "o207[t]:bv[8] = { 1 }:bv[8]")),
+        ("W7", valid(TEXT_W,
+                     "i212[t]:bv[24] <= i210[t]:bv[24]",
+                     "o203[t]:bv[24] <= i210[t]:bv[24]")),
+        ("R1", valid(TEXT_R,
+                     "(i200[t]:bv[8] = { 3 }:bv[8]) && "
+                     "(o200[t]:bv[24] > { 0 }:bv[24]) && "
+                     "(i5[t]:bv[64] < i216[t]:bv[64])",
+                     "o200[t]:bv[24] = i210[t]:bv[24]")),
         ("R2", valid(TEXT_R,
                      "(i200[t]:bv[8] = { 3 }:bv[8]) && "
                      "(i5[t]:bv[64] >= i216[t]:bv[64])",
                      "(o200[t]:bv[24] = i2[t]:bv[24]) && "
                      "(o201[t]:bv[384] = i201[t]:bv[384]) && "
                      "(o206[t]:bv[8] = { 1 }:bv[8])")),
+        ("R3", valid(TEXT_R,
+                     "(i200[t]:bv[8] = { 3 }:bv[8]) && "
+                     "(i5[t]:bv[64] >= i230[t]:bv[64]) && "
+                     "(i5[t]:bv[64] < i216[t]:bv[64]) && "
+                     "(i2[t]:bv[24] < i210[t]:bv[24]) && "
+                     "(i205[t]:bv[8] >= { 2 }:bv[8]) && "
+                     "(i230[t]:bv[64] < { 4294967296 }:bv[64])",
+                     "(o200[t]:bv[24] = { 0 }:bv[24]) && "
+                     "(o205[t]:bv[64] = i230[t]:bv[64] + i211[t]:bv[64])")),
+        ("R4", valid(TEXT_R, "i200[t]:bv[8] = { 2 }:bv[8]",
+                     "o207[t]:bv[8] = { 1 }:bv[8]")),
+        ("R5", valid(TEXT_R,
+                     "(i200[t]:bv[8] = { 3 }:bv[8]) && "
+                     "(i5[t]:bv[64] >= i230[t]:bv[64]) && "
+                     "(i5[t]:bv[64] < i216[t]:bv[64]) && "
+                     "(i205[t]:bv[8] >= { 2 }:bv[8]) && "
+                     "(i230[t]:bv[64] < { 4294967296 }:bv[64])",
+                     "o205[t]:bv[64] = i230[t]:bv[64] + i211[t]:bv[64]")),
         ("Y1", valid(TEXT_Y,
                      "(i200[t]:bv[8] = { 2 }:bv[8]) && "
                      "(o200[t]:bv[24] > { 0 }:bv[24])",
                      "(o200[t]:bv[24] = i2[t]:bv[24]) && "
                      "(o201[t]:bv[384] = i213[t]:bv[384]) && "
                      "(o206[t]:bv[8] = { 1 }:bv[8])")),
+        ("Y2", valid(TEXT_Y,
+                     "(i200[t]:bv[8] = { 2 }:bv[8]) && "
+                     "(o200[t]:bv[24] > { 0 }:bv[24])",
+                     "i232[t]:bv[384] = i213[t]:bv[384]")),
+        ("Y3", valid(TEXT_Y, "i200[t]:bv[8] = { 4 }:bv[8]",
+                     "o205[t]:bv[64] = { 0 }:bv[64]")),
     ]
     failures = []
     for name, formula in checks:
