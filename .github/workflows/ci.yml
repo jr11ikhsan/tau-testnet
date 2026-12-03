@@ -110,5 +110,6 @@ jobs:
           tests/test_tau_engine_concurrency.py
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
+          tests/test_revisi_b01_rules_native.py
           -p no:asyncio -v
           "
