@@ -670,6 +670,10 @@ def test_failed_requests_are_named_and_the_registry_does_not_move(
     assert entry.status == STATUS_FAILED
     assert "does not build" in entry.failure_reason
     assert _registry_dict(chain.lm) == {}
+    # Commit first: getapprovalslots reads the feature flag from the
+    # committed lifecycle manager, and errors FEATURE_INACTIVE before
+    # any commit (test bug in the first run, not a design mismatch).
+    _checkpoint(chain, {})
     view = _data(getruleoffers.execute(
         "getruleoffers " + ALICE, types.SimpleNamespace(db=db)))
     assert _view_bodies(view) == {}
