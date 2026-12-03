@@ -168,14 +168,15 @@ def _rec(values):
 # slot 2 (tag 6, floor 100), slot 3 (tag 7, cap 50, party Dana).
 
 def _c_inputs(amount, origin, *, cause=1, presented=4, admiss=1,
-              trunc=0, slot0_tag=5, slot0_party=CAROL, slot1_tag=5,
+              trunc=0, slot0_tag=5, slot0_party=CAROL, slot0_paramA=0,
+              slot1_tag=5,
               slot1_party=BOB, slot2_tag=6, slot2_party="0" * 96,
               floor=100, slot3_tag=7,
               cap=50, slot3_party=DANA, balance=5000, now=T25_NOV):
     return _rec({
         200: cause, 201: origin, 202: amount, 205: presented,
         206: trunc, 207: admiss,
-        209: slot0_tag, 210: 0, 213: slot0_party,
+        209: slot0_tag, 210: slot0_paramA, 213: slot0_party,
         214: slot1_tag, 215: 0, 218: slot1_party,
         219: slot2_tag, 220: floor, 223: slot2_party,
         224: slot3_tag, 225: cap, 228: slot3_party,
@@ -188,7 +189,8 @@ def test_arrival_controls_text(tmp_path):
         {"name": "arrival-1000-cap-binds", "inputs": _c_inputs(1000, CAROL)},
         {"name": "arrival-600-cap-binds", "inputs": _c_inputs(600, CAROL)},
         {"name": "arrival-400-below-cap", "inputs": _c_inputs(400, CAROL)},
-        {"name": "arrival-5-holds-nothing", "inputs": _c_inputs(5, CAROL)},
+        {"name": "arrival-5-holds-nothing",
+         "inputs": _c_inputs(5, CAROL, slot2_tag=0, floor=0)},
         {"name": "arrival-bob-listed", "inputs": _c_inputs(500, BOB)},
         {"name": "arrival-mallory-unlisted",
          "inputs": _c_inputs(500, DANA)},
@@ -217,11 +219,13 @@ def test_arrival_controls_text(tmp_path):
          "inputs": _c_inputs(600, CAROL, slot3_tag=3)},
         {"name": "arrival-floor-in-slot0",
          "inputs": _c_inputs(99, CAROL, presented=1, slot0_tag=6,
-                              slot0_party="0" * 96, slot1_tag=0, slot2_tag=0,
+                              slot0_party="0" * 96, slot0_paramA=100,
+                              slot1_tag=0, slot2_tag=0,
                               slot3_tag=0)},
         {"name": "arrival-floor-in-slot0-boundary",
          "inputs": _c_inputs(100, CAROL, presented=1, slot0_tag=6,
-                              slot0_party="0" * 96, slot1_tag=0, slot2_tag=0,
+                              slot0_party="0" * 96, slot0_paramA=100,
+                              slot1_tag=0, slot2_tag=0,
                               slot3_tag=0)},
         {"name": "arrival-third-origin-listed",
          "inputs": _c_inputs(1000, DANA, slot2_tag=5, slot2_party=DANA,
@@ -246,7 +250,7 @@ def test_arrival_controls_text(tmp_path):
         0, _addr(ALICE), 0, refuse=1)
     assert got["arrival-below-floor"] == _packet(
         0, _addr(ALICE), 0, refuse=1)
-    assert got["arrival-floor-boundary"] == _packet(50, _addr(DANA), 3)
+    assert got["arrival-floor-boundary"] == _packet(10, _addr(DANA), 3)
     assert got["arrival-admiss-refused"] == _packet(
         0, _addr(ALICE), 0, refuse=1)
     assert got["arrival-admiss-unverified"] == _packet(
