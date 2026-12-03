@@ -420,4 +420,5 @@ def test_arrival_pay_to_third_party_is_refused_and_freeze_is_emergent():
                           "reg0": 0, "reg1": 0, "wake": 0,
                           "close": 1, "refuse": 0},
                          "clock", CAROL, CAROL) == "Ok"
-    assert m2.free[CAROL] == 400
+    assert m2.free[CAROL] == 1000  # 600 left after the hold + 400 refunded
+    # whole: the freeze cost Carol the draw, not the principal
