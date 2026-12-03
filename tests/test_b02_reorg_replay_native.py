@@ -243,10 +243,12 @@ def _run_spec_child(tmp_path, name, rules, probes):
         "emit(res)\n"
     )
     script = tmp_path / (name + ".py")
+    # ROUTER must be defined BEFORE the preamble: the preamble boots
+    # the interpreter from ROUTER at its own top level.
     script.write_text(
-        _SPEC_CHILD_PREAMBLE
-        + "\nROUTER = " + json.dumps(_router()) + "\n"
-        + body)
+        "ROUTER = " + json.dumps(_router()) + "\n"
+        + _SPEC_CHILD_PREAMBLE
+        + "\n" + body)
     env = dict(os.environ)
     env["SPEC_DB"] = str(tmp_path / (name + ".db"))
     env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
