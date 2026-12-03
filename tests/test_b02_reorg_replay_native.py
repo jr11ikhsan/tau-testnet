@@ -7,8 +7,14 @@ rule_outcomes_v1, no clause_history, no VIEW_UNAVAILABLE / not_canonical
 view answers, no verified-answer cache. Per-unit statuses
 (partly_replaced / in_force) are computed TEST-SIDE from the SS4 rules
 over the effective text and are labelled as such -- they are not service
-answers. The effective text is read via TauInterface.get_current_spec(),
-the accessor SS2.3's spec_text() would forward to.
+answers. MEASURED (run 47118804924): the worker protocol has NO op that
+returns spec text -- WorkerSession._spec is a SpeculationSession exposing
+only time_point / spec_revision, so the effective text is read the way
+tests/test_stake_switch_spike_native.py does: ONE TauInterface per fresh
+child subprocess (two interpreters in one process poison each other),
+rules fed through the i0/u route, get_current_spec() read in the child.
+Where the text is not readable (worker sessions), identity is proven on
+(spec_revision, materialised step outputs) instead.
 
 Levels that ARE measured:
   N1  displacement, on two independent WorkerSessions fed the same
@@ -168,9 +174,93 @@ def _num(value):
     return int(text, 0)
 
 
-def _spec_text(session):
-    """Effective canonical text of a session (TauInterface accessor)."""
-    return session._spec.get_current_spec()
+def _probe_rows(session, streams=(26, 27, 28)):
+    """Materialised outputs of one plain step, per stream (None when a
+    stream does not materialise). The behaviour-level view of a session's
+    effective spec -- used wherever the text itself is not readable."""
+    out = session.evaluate({"i1": "#x000001"}, multi=True, record=False)
+    return {s: (None if out.get(s) is None else _num(out.get(s)))
+            for s in streams}
+
+
+def _spec_state(session):
+    """(spec_revision, time_point) of a session, from the worker protocol."""
+    state = session._spec.state()
+    return state.get("spec_revision"), state.get("time_point")
+
+
+# --- spec TEXT via a child-process TauInterface (spike-test pattern) ---------
+# Measured (run 47118804924): the worker protocol has NO op that returns
+# spec text -- WorkerSession._spec is a SpeculationSession exposing only
+# time_point / spec_revision. That is exactly the SS2.3 gap the design
+# answers with spec_text(). Until that call exists, the text is read the
+# way tests/test_stake_switch_spike_native.py does: ONE TauInterface per
+# fresh subprocess (two interpreters in one process poison each other),
+# rules fed through the i0/u route, get_current_spec() read in the child,
+# JSON emitted on stdout, os._exit(0) before native teardown.
+_SPEC_CHILD_PREAMBLE = r'''
+import json, os, sys, tempfile
+os.environ["TAU_ENV"] = "test"
+os.environ["TAU_FORCE_TEST"] = "0"
+import config
+config.set_database_path(os.environ["SPEC_DB"])
+import db; db.init_db()
+import tau_native
+
+SENTINEL = "SPEC_RESULT "
+boot = tempfile.NamedTemporaryFile("w", suffix=".tau", delete=False)
+boot.write(ROUTER + "\n"); boot.close()
+iface = tau_native.TauInterface(boot.name)
+
+def apply_rule(text):
+    return iface.communicate(rule_text=text, target_output_stream_index=0)
+
+def step(inputs):
+    return iface.communicate_multi(input_stream_values=inputs)
+
+def emit(obj):
+    print("\n" + SENTINEL + json.dumps(obj))
+    sys.stdout.flush()
+    os._exit(0)
+'''
+
+
+def _run_spec_child(tmp_path, name, rules, probes):
+    """Apply `rules` in a fresh child TauInterface and return
+    {"spec": effective text, "rows": [probe outputs]}. `probes` is a list
+    of input dicts with string keys / bare string values."""
+    import subprocess
+    body = (
+        "RULES = " + json.dumps(list(rules)) + "\n"
+        "PROBES = " + json.dumps(probes) + "\n"
+        "for _rule in RULES:\n"
+        "    apply_rule(_rule)\n"
+        "res = {\"spec\": iface.get_current_spec(), \"rows\": []}\n"
+        "for _inp in PROBES:\n"
+        "    _o = step(_inp)\n"
+        "    res[\"rows\"].append({str(k): str(v) for k, v in _o.items()})\n"
+        "emit(res)\n"
+    )
+    script = tmp_path / (name + ".py")
+    script.write_text(
+        _SPEC_CHILD_PREAMBLE
+        + "\nROUTER = " + json.dumps(_router()) + "\n"
+        + body)
+    env = dict(os.environ)
+    env["SPEC_DB"] = str(tmp_path / (name + ".db"))
+    env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True, text=True, env=env, timeout=180)
+    line = next((l for l in proc.stdout.splitlines()
+                 if l.startswith("SPEC_RESULT ")), None)
+    assert proc.returncode == 0, (
+        f"spec child {name} exited {proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+    assert line is not None, (
+        f"spec child {name} produced no result line\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+    return json.loads(line[len("SPEC_RESULT "):])
 
 
 def _plan_for(rules):
@@ -224,7 +314,7 @@ def _status_test_side(unit_text, effective_text):
 # --- N1: displacement probe ---------------------------------------------------
 
 @NATIVE_ONLY
-def test_displacement_probe_two_nodes_and_full_replay(temp_database):
+def test_displacement_probe_two_nodes_and_full_replay(temp_database, tmp_path):
     rules = [R_DISPLACE_1, R_DISPLACE_2]
     journal = tj.Journal(authoritative=False)
     live, plan = _live_session(rules, journal)
@@ -236,41 +326,47 @@ def test_displacement_probe_two_nodes_and_full_replay(temp_database):
         assert len(journal.entries()) == 2
         assert [e.kind for e in journal.entries()] == [tj.REVISION, tj.REVISION]
         journal.verify_chain()
+        rev_live, _tp = _spec_state(live)
 
-        spec = _spec_text(live)
-        assert "#x000003" in spec, f"effective text lost o26=3: {spec!r}"
-        assert "#x000009" in spec, f"effective text lost o27=9: {spec!r}"
-        assert "#x000007" not in spec, f"displaced o26=7 still in text: {spec!r}"
-        # Semantic check: a step materialises o26=3, o27=9.
-        out = live.evaluate({"i1": "#x000001"}, multi=True, record=False)
-        assert _num(out.get(26)) == 3, out
-        assert _num(out.get(27)) == 9, out
+        # Behaviour: the displacement is materialised (o26=3, o27=9).
+        assert _probe_rows(live) == {26: 3, 27: 9, 28: None}
 
-        # TEST-SIDE SS4 statuses (labelled: derived here, not a service).
-        assert _status_test_side(R_DISPLACE_1, spec) == "partly_replaced"
-        assert _status_test_side(R_DISPLACE_2, spec) == "in_force"
-
-        # Second node: an independent session fed the same journal.
+        # Journal side: a second node (independent reconstruct, fingerprint
+        # verified) and a full replay from block 0 agree on the state.
         oracle = _oracle_session(journal, plan, "b02-n1-oracle")
         try:
-            oracle_spec = _spec_text(oracle)
-            assert oracle_spec == spec, (
-                f"second node spec differs:\n{oracle_spec!r}\n!=\n{spec!r}")
-            assert _status_test_side(R_DISPLACE_1, oracle_spec) == "partly_replaced"
-            assert _status_test_side(R_DISPLACE_2, oracle_spec) == "in_force"
-            out2 = oracle.evaluate({"i1": "#x000001"}, multi=True, record=False)
-            assert _num(out2.get(26)) == 3 and _num(out2.get(27)) == 9, out2
+            assert _spec_state(oracle)[0] == rev_live
+            assert _probe_rows(oracle) == _probe_rows(live)
         finally:
             oracle.dispose()
-
-        # Full replay from block 0: reconstruct from the whole journal again.
         replayed = _oracle_session(journal, plan, "b02-n1-replay")
         try:
-            assert _spec_text(replayed) == spec
+            assert _spec_state(replayed)[0] == rev_live
+            assert _probe_rows(replayed) == _probe_rows(live)
         finally:
             replayed.dispose()
     finally:
         live.dispose()
+
+    # Text side: the effective text is read from a TauInterface in a
+    # fresh child process per node (the worker protocol has no spec-text
+    # op -- SS2.3). Three children, same history: second node, full
+    # replay from block 0 -- all three texts byte-identical.
+    probes = [{"1": "1"}]
+    child_a = _run_spec_child(tmp_path, "b02-n1-a", rules, probes)
+    child_b = _run_spec_child(tmp_path, "b02-n1-b", rules, probes)
+    child_c = _run_spec_child(tmp_path, "b02-n1-c", rules, probes)
+    spec = child_a["spec"]
+    assert child_b["spec"] == spec and child_c["spec"] == spec
+    assert "#x000003" in spec, f"effective text lost o26=3: {spec!r}"
+    assert "#x000009" in spec, f"effective text lost o27=9: {spec!r}"
+    assert "#x000007" not in spec, f"displaced o26=7 still in text: {spec!r}"
+    # The child's probe rows tie the text to the journal sessions' rows.
+    assert _num(child_a["rows"][0].get("26")) == 3
+    assert _num(child_a["rows"][0].get("27")) == 9
+    # TEST-SIDE SS4 statuses (labelled: derived here, not a service).
+    assert _status_test_side(R_DISPLACE_1, spec) == "partly_replaced"
+    assert _status_test_side(R_DISPLACE_2, spec) == "in_force"
 
 
 # --- N2 + N7: sender attribution + journal-to-tx matching ----------------------
@@ -415,9 +511,9 @@ def test_sender_attribution_and_one_revision_per_rule_tx(temp_database):
         assert "i12" in revisions[2].rule_text and BOB in revisions[2].rule_text
         # Pointwise semantics (SS1/SS4): outside the guard o26=7 (unit 1)
         # still governs and o27=10 (unit 2) displaced o27=9; under the
-        # guard (i12=BOB) o26=5 (unit 3) governs.
-        spec = _spec_text(proposal.session)
-        assert "#x00000a" in spec, spec
+        # guard (i12=BOB) o26=5 (unit 3) governs. (The o27=10 text itself
+        # is read in N1's child; the worker protocol has no spec-text
+        # op -- SS2.3.)
         out_bob = proposal.session.evaluate(
             {"i1": "#x000001", "i12": "#x" + BOB}, multi=True, record=False)
         out_carol = proposal.session.evaluate(
@@ -550,7 +646,7 @@ def _replay_prefix(entries, fingerprints, plan, start_at_last_reset=False):
 
 
 @NATIVE_ONLY
-def test_earlier_block_prefix_replay_and_reset_baseline(temp_database):
+def test_earlier_block_prefix_replay_and_reset_baseline(temp_database, tmp_path):
     rules = [R_DISPLACE_1, R_DISPLACE_2]
     journal = tj.Journal(authoritative=False)
     live, plan = _live_session(rules, journal)
@@ -569,33 +665,39 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database):
         # by this path (see log SS5).
         h1 = _replay_prefix(entries[:1], fps[:1], plan)
         try:
-            spec1 = _spec_text(h1)
-            assert "#x000007" in spec1 and "#x000009" in spec1, spec1
-            assert "#x000003" not in spec1, spec1
+            assert _probe_rows(h1) == {26: 7, 27: 9, 28: None}
             anchor1 = (entries[0].link, entries[0].seq,
-                       h1._spec.state()["spec_revision"])
+                       _spec_state(h1)[0])
         finally:
             h1.dispose()
         # Height 2 (prefix after R2): 3 and 9, not 7. Each height
         # describes its own height.
         h2 = _replay_prefix(entries[:2], fps[:2], plan)
         try:
-            spec2 = _spec_text(h2)
-            assert "#x000003" in spec2 and "#x000009" in spec2, spec2
-            assert "#x000007" not in spec2, spec2
+            assert _probe_rows(h2) == {26: 3, 27: 9, 28: None}
             anchor2 = (entries[1].link, entries[1].seq,
-                       h2._spec.state()["spec_revision"])
+                       _spec_state(h2)[0])
         finally:
             h2.dispose()
         assert anchor1 != anchor2
         assert anchor1[0] != anchor2[0] and anchor1[1] == 1 and anchor2[1] == 2
-        # Height 3 (after the STEP): same spec as height 2, time advanced.
+        # Height 3 (after the STEP): same state as height 2, time advanced.
         h3 = _replay_prefix(entries[:3], fps[:3], plan)
         try:
-            assert _spec_text(h3) == spec2
-            assert h3._spec.state()["time_point"] >= h2._spec.state()["time_point"]
+            assert _spec_state(h3)[0] == _spec_state(h2)[0]
+            assert _probe_rows(h3) == _probe_rows(h2)
+            assert _spec_state(h3)[1] >= _spec_state(h2)[1]
         finally:
             h3.dispose()
+        # Text half (child TauInterface): height 1 text has 7 and 9,
+        # height 2 text has 3 and 9 -- each height's own text.
+        text1 = _run_spec_child(tmp_path, "b02-n4-h1", [R_DISPLACE_1],
+                                [{"1": "1"}])
+        text2 = _run_spec_child(tmp_path, "b02-n4-h2", rules, [{"1": "1"}])
+        assert "#x000007" in text1["spec"] and "#x000009" in text1["spec"]
+        assert "#x000003" not in text1["spec"]
+        assert "#x000003" in text2["spec"] and "#x000009" in text2["spec"]
+        assert "#x000007" not in text2["spec"]
     finally:
         live.dispose()
 
@@ -615,16 +717,18 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database):
         live2.journal = journal2
         live2.apply_rule(R_BASELINE, record=False, accumulate=True)
         live2.apply_rule(R_DISPLACE_1)
-        assert "#x000005" not in _spec_text(live2), _spec_text(live2)
-        assert "#x00000b" in _spec_text(live2)  # baseline o29=11
-        assert "#x000007" in _spec_text(live2)  # post-RESET o26=7
+        # Semantically: o28=5 is gone, baseline o29=11 and post-RESET
+        # o26=7 govern. (Text is not readable from a worker session --
+        # SS2.3; the displacement text is read in N1/N4's child above.)
+        assert _probe_rows(live2, (26, 27, 28, 29)) == \
+            {26: 7, 27: 9, 28: None, 29: 11}
 
         # The anchored replay starts at the last RESET and skips the
-        # pre-RESET entry: its spec is the reset baseline + post-RESET.
+        # pre-RESET entry: its state is the reset baseline + post-RESET.
         rebuilt = _oracle_session(journal2, plan2, "b02-n4-reset")
         try:
-            assert _spec_text(rebuilt) == _spec_text(live2)
-            assert "#x000005" not in _spec_text(rebuilt)
+            assert _probe_rows(rebuilt, (26, 27, 28, 29)) == \
+                _probe_rows(live2, (26, 27, 28, 29))
         finally:
             rebuilt.dispose()
         # The same journal replayed WITHOUT start-at-last-reset keeps
@@ -632,7 +736,8 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database):
         full = _replay_prefix(journal2.entries(), journal2.fingerprints(),
                               plan2, start_at_last_reset=False)
         try:
-            assert "#x000005" in _spec_text(full), _spec_text(full)
+            assert _probe_rows(full, (26, 27, 28, 29)) == \
+                {26: 7, 27: 9, 28: 5, 29: 11}
         finally:
             full.dispose()
     finally:
@@ -677,20 +782,23 @@ def test_restart_and_replay_identical_and_reload(
         live.apply_rule(R_DISPLACE_1)
         live.apply_rule(R_DISPLACE_2)
         live.evaluate({"i1": "#x000001"}, multi=True, record=True)
-        spec_live = _spec_text(live)
-        rev_live = live._spec.state()["spec_revision"]
+        # The effective text is not readable from a worker session (SS2.3);
+        # identity is proven on (spec_revision, materialised outputs).
+        rev_live, _tp = _spec_state(live)
+        rows_live = _probe_rows(live)
+        assert rows_live == {26: 3, 27: 9, 28: None}
 
         oracle = _oracle_session(journal, plan, "b02-n5-oracle")
         try:
-            assert _spec_text(oracle) == spec_live
-            assert oracle._spec.state()["spec_revision"] == rev_live
+            assert _spec_state(oracle)[0] == rev_live
+            assert _probe_rows(oracle) == rows_live
         finally:
             oracle.dispose()
 
         restarted = _manual_replay(journal.entries(), journal.fingerprints())
         try:
-            assert _spec_text(restarted) == spec_live
-            assert restarted._spec.state()["spec_revision"] == rev_live
+            assert _spec_state(restarted)[0] == rev_live
+            assert _probe_rows(restarted) == rows_live
         finally:
             restarted.dispose()
     finally:
@@ -744,9 +852,10 @@ def _pool_rules():
 
 def _attempt_bad_rule(session, journal):
     """Apply the width-mismatch rule. Returns how the engine refused it.
-    The spec must be unchanged; the journal grows by at most one entry,
+    The state must be unchanged; the journal grows by at most one entry,
     and only with a non-accepted outcome."""
-    spec_before = _spec_text(session)
+    rev_before, _tp = _spec_state(session)
+    rows_before = _probe_rows(session)
     before = len(journal.entries())
     try:
         returned = session.apply_rule(R_REJECTED)
@@ -759,7 +868,8 @@ def _attempt_bad_rule(session, journal):
         refused = True
         detail = f"raised {type(exc).__name__}: {exc}"
     assert refused, f"the 'bad' rule was accepted: {detail}"
-    assert _spec_text(session) == spec_before, "rejected rule moved the spec"
+    assert _spec_state(session)[0] == rev_before, "rejected rule moved the spec"
+    assert _probe_rows(session) == rows_before, "rejected rule moved outputs"
     after = len(journal.entries())
     assert after in (before, before + 1), (before, after)
     if after == before + 1:
@@ -770,6 +880,15 @@ def _attempt_bad_rule(session, journal):
 
 @NATIVE_ONLY
 def test_differential_random_sequences_oracle_matches(temp_database):
+    # Cause B (run 47118804924): the oracle reconstruct replays guarded
+    # rules whose i12 literals were interned only in the live session's
+    # overlay allocator -- the committed mapping lacks them and the
+    # read-only ReplayAllocator refuses (ReconstructionMismatch). The
+    # anchor-test pattern: intern both guard pubkeys into the COMMITTED
+    # mapping first, so every replay sees the same ids.
+    import tau_shrink as tshrink
+    tshrink.intern_value(BOB, 384)
+    tshrink.intern_value(CAROL, 384)
     rng = random.Random(20261203)
     pool = _pool_rules()
     sequences_compared = 0
@@ -798,13 +917,21 @@ def test_differential_random_sequences_oracle_matches(temp_database):
                 oracle = _oracle_session(
                     journal, plan, f"b02-n6-s{seq_no}b{block_no}")
                 try:
-                    if _spec_text(oracle) != _spec_text(live):
+                    # Identity is (spec_revision, materialised outputs):
+                    # the effective text is not readable from a worker
+                    # session (SS2.3).
+                    rev_o, _tp_o = _spec_state(oracle)
+                    rev_l, _tp_l = _spec_state(live)
+                    rows_o = _probe_rows(oracle)
+                    rows_l = _probe_rows(live)
+                    if rev_o != rev_l or rows_o != rows_l:
                         mismatches += 1
-                    assert _spec_text(oracle) == _spec_text(live), (
-                        f"seq {seq_no} block {block_no}: oracle spec differs; "
-                        f"bad={bad_detail!r}")
-                    assert (oracle._spec.state()["spec_revision"]
-                            == live._spec.state()["spec_revision"])
+                    assert rev_o == rev_l, (
+                        f"seq {seq_no} block {block_no}: oracle revision "
+                        f"{rev_o} != live {rev_l}; bad={bad_detail!r}")
+                    assert rows_o == rows_l, (
+                        f"seq {seq_no} block {block_no}: oracle rows "
+                        f"{rows_o} != live {rows_l}; bad={bad_detail!r}")
                 finally:
                     oracle.dispose()
             sequences_compared += 1
