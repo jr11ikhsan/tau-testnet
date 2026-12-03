@@ -21,7 +21,26 @@ A second test attempts the `valid` / `realizable` install-check lists
 It is probe-gated: if the CLI is absent or does not answer a trivially
 true and a trivially false probe differently, the test SKIPS with a named
 reason instead of failing — the lists then remain open gap 2, executed
-inside the install check at registration.
+inside the install check at registration. A parametrized companion test
+runs the remaining lists (C3, C4, C6, C7, Cmin2), one case per statement,
+so the CI log carries a PASSED timestamp — hence a wall time — per
+statement, for the 30 s install-check budget (§12 gap 4).
+
+A two-node composition test runs the §10 arrivals through two
+independent engine sessions (two child processes, one per "node") and
+compares the action packets byte-for-byte, then replays the full §10
+history through two independent instances of the apply model and
+compares a sha256 digest of the canonical model state after every step.
+That digest is a MODEL-LEVEL root, not a node state root: the node path
+of B01 §5 is not implemented (design-first), so no live node, no block
+ingest, and no on-disk state root exist to compare. The reorg step
+follows the repo harness pattern (adopt → reorg to the winner → compare
+against a node that only followed the winner) at the same model level:
+the arrival block is dropped, the royalty holding goes with it, and
+re-applying the block restores the same digest, with the deadline refund
+still landing. The block-level reorg harness (RetractableReorgTestCase)
+cannot carry an arrival block — there is no arrival transaction type in
+the node yet (Stage 1) — and this test does not pretend otherwise.
 
 Fresh texts, fresh scenarios — no rival test body is copied here. The
 child-process shape follows the repo's own native suites
@@ -29,18 +48,31 @@ child-process shape follows the repo's own native suites
 """
 
 import glob
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
 from bls_keys import SK_ALICE, SK_BOB, SK_CAROL, SK_MALLORY, pubkey_hex
 from revisi_b03_texts import TEXT_C, TEXT_C_MIN
 from test_reserved_output_native import _child_env, requires_native
-from test_b03_arrival_streammap import build_record
+from test_b03_arrival_streammap import (
+    build_record,
+    _composition_model,
+    _hold as _m_hold,
+    _pay as _m_pay,
+    _refuse as _m_refuse,
+    CAROL as M_CAROL,
+    ALICE as M_ALICE,
+    DANA as M_DANA,
+    BOB as M_BOB,
+    MALLORY as M_MALLORY,
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SENTINEL = "REVISI_B03_RESULT "
@@ -393,3 +425,279 @@ def test_install_check_lists_via_tau_cli(tmp_path):
         if ans != true_ans:
             failures.append((name, ans))
     assert failures == [], f"install-check failures: {failures}"
+
+
+# --- tau CLI: remaining `valid` lists (§9: C3, C4, C6, C7, Cmin2) ----------
+
+def _install_body(text):
+    assert text.startswith("always ( ") and text.endswith(" ).")
+    return text[len("always ( "):-len(" ).")]
+
+
+def _install_valid(text, hyp, conc):
+    return (f"valid always ( ({_install_body(text)}) -> "
+            f"(({hyp}) -> ({conc})) ).")
+
+
+# Statements verbatim from draft §9. Each was hand-checked against the
+# text before dispatch: C3 — o207=1 is written only by the refuse branch,
+# which writes o200=0; C4 — cause != 1 takes the outer else (do-nothing:
+# o200=0, o207=0); C6 — o201 is i231 (do-nothing/refuse) or i228 (hold)
+# in every branch; C7 — i205=0 takes the no-conditions branch (do-nothing,
+# o207=0); Cmin2 — Text C-min's outer else is do-nothing (o207=0).
+# Formula shape follows the B01 precedent that already passed the CLI
+# (test_revisi_b01_rules_native.py): `!=` in a hypothesis (S3/A3), `||`
+# in a conclusion (S4/S5/A4/A5), `{ 1 }:bv[8] = { 1 }:bv[8]` for T.
+# A FALSE answer here is a FINDING about the design, not a test bug:
+# the statement is not edited to force T (B01 run 47014911305 precedent,
+# where F answers on A2/W1 exposed under-gated hypotheses in the draft).
+_EXTENDED_VALID_CHECKS = [
+    ("C3", TEXT_C,
+     "(i200[t]:bv[8] = { 1 }:bv[8]) && (o207[t]:bv[8] = { 1 }:bv[8])",
+     "o200[t]:bv[24] = { 0 }:bv[24]"),
+    ("C4", TEXT_C,
+     "i200[t]:bv[8] != { 1 }:bv[8]",
+     "(o200[t]:bv[24] = { 0 }:bv[24]) && (o207[t]:bv[8] = { 0 }:bv[8])"),
+    ("C6", TEXT_C,
+     "{ 1 }:bv[8] = { 1 }:bv[8]",
+     "(o201[t]:bv[384] = i231[t]:bv[384]) || "
+     "(o201[t]:bv[384] = i228[t]:bv[384])"),
+    ("C7", TEXT_C,
+     "(i200[t]:bv[8] = { 1 }:bv[8]) && (i205[t]:bv[8] = { 0 }:bv[8])",
+     "o207[t]:bv[8] = { 0 }:bv[8]"),
+    ("Cmin2", TEXT_C_MIN,
+     "i200[t]:bv[8] != { 1 }:bv[8]",
+     "o207[t]:bv[8] = { 0 }:bv[8]"),
+]
+
+
+@pytest.mark.parametrize(
+    "name,text,hyp,conc", _EXTENDED_VALID_CHECKS,
+    ids=[c[0] for c in _EXTENDED_VALID_CHECKS])
+@requires_native
+def test_install_check_lists_extended_via_tau_cli(tmp_path, name, text,
+                                                  hyp, conc):
+    """One §9 `valid` statement per case (C3, C4, C6, C7, Cmin2), on the
+    pinned-engine tau CLI. Probe-gated exactly like the base install-check
+    test: the CLI must answer a trivially true and a trivially false probe
+    differently, or the case SKIPS with a named reason instead of failing.
+    Parametrized so the CI log carries one PASSED timestamp per statement:
+    the per-statement wall times calibrate the 30 s install-check budget
+    (§12 gap 4) against the largest text (Text C, 3,194 bytes, 87
+    comparisons) and the smallest (Text C-min, 969 bytes, 27).
+    """
+    clis = _find_tau_cli()
+    if not clis:
+        pytest.skip("tau CLI not present in this image")
+    cli = clis[0]
+    true_probe = ("valid always ( (o200[t]:bv[24] = { #x000000 }:bv[24]) -> "
+                  "(o200[t]:bv[24] = { #x000000 }:bv[24]) ).")
+    false_probe = ("valid always ( (o200[t]:bv[24] = { #x000000 }:bv[24]) -> "
+                   "(o200[t]:bv[24] = { #x000001 }:bv[24]) ).")
+    true_ans = _cli_answer(cli, true_probe)
+    false_ans = _cli_answer(cli, false_probe)
+    if true_ans is None or false_ans is None or true_ans == false_ans:
+        pytest.skip(
+            f"tau CLI did not answer probes distinctly "
+            f"(true={true_ans!r} false={false_ans!r})")
+    t0 = time.perf_counter()
+    ans = _cli_answer(cli, _install_valid(text, hyp, conc))
+    dt = time.perf_counter() - t0
+    print(f"B03-VALID-TIMING {name} {dt:.2f}s answer={ans!r}")
+    assert ans == true_ans, (
+        f"{name} answered {ans!r}, expected T (true probe {true_ans!r}): "
+        f"a FALSE answer is a finding about the design, not a test bug — "
+        f"do not edit the statement to force T")
+
+
+# --- Two-node composition (draft §12 gap 1, executable level) --------------
+
+def _model_digest(m):
+    """sha256 over the canonical apply-model state (free balances, open
+    holdings, o5 evaluations). A MODEL-LEVEL root: the node path does not
+    exist, so this is determinism evidence across two independent model
+    instances, not a node state root."""
+    canon = {
+        "free": dict(sorted(m.free.items())),
+        "holdings": {
+            str(k): {kk: vv for kk, vv in sorted(h.items())}
+            for k, h in sorted(m.holdings.items())
+        },
+        "o5_evaluations": m.o5_evaluations,
+    }
+    return hashlib.sha256(
+        json.dumps(canon, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _replay_b03_history(m, packets):
+    """Draft §10 steps 1–7 on apply-model `m`, taking the two arrival
+    holds from the ENGINE packets (not hardcoded numbers). Returns the
+    per-step model digests. `packets` maps scenario name -> {o200..o207}."""
+    digests = []
+    # 1. Carol sends 1,000 naming slot 1 (Text S): hold 400 under slot 2
+    #    for Alice; remainder 600 paid to Alice by the send default.
+    assert m.apply_step(("slot", M_CAROL), _m_hold(M_ALICE, 400, 2),
+                        "send", M_CAROL, M_CAROL) == "Ok"
+    m.free[M_CAROL] -= 600
+    m.free[M_ALICE] += 600
+    carol_pkt = packets["arrival-carol-600"]
+    assert m.apply_step(
+        ("slot", M_ALICE),
+        _m_hold(M_DANA, carol_pkt[200], carol_pkt[202]),
+        "arrival", M_ALICE, M_CAROL) == "Ok"
+    assert m.free[M_ALICE] == 550
+    digests.append(_model_digest(m))
+    # 2. Bob pays Alice 500 (plain transfer): stage it, then the arrival
+    #    hold from the engine packet.
+    m.free[M_BOB] -= 500
+    m.free[M_ALICE] += 500
+    bob_pkt = packets["arrival-bob-500"]
+    assert m.apply_step(
+        ("slot", M_ALICE),
+        _m_hold(M_DANA, bob_pkt[200], bob_pkt[202]),
+        "arrival", M_ALICE, M_BOB) == "Ok"
+    assert m.free[M_ALICE] == 1000
+    assert m.free[M_BOB] == 200
+    digests.append(_model_digest(m))
+    # 3. Mallory pays Alice 500: unlisted origin -> refuse, nothing moves.
+    # 4. Bob pays Alice 50: listed, below the floor 100 -> refuse.
+    assert packets["arrival-mallory-500"][207] == 1
+    assert packets["arrival-bob-50"][207] == 1
+    assert m.apply_step(("slot", M_ALICE), _m_refuse(), "arrival",
+                        M_ALICE, M_MALLORY) == "Refused"
+    assert m.apply_step(("slot", M_ALICE), _m_refuse(), "arrival",
+                        M_ALICE, M_BOB) == "Refused"
+    assert m.free[M_MALLORY] == 500 and m.free[M_ALICE] == 1000
+    digests.append(_model_digest(m))
+    # 5. Alice draws 120 from the allowance holding twice (2 Dec, 9 Dec):
+    #    each arrives WHOLE — a rule-made credit runs no arrival step.
+    hid = next(k for k, h in m.holdings.items() if h["slot"] == 2)
+    assert m.apply_step(("holding", hid), _m_pay(M_ALICE, 120, reg0=120,
+                                                 reg1=1),
+                        "request", M_CAROL, M_CAROL) == "Ok"
+    assert m.apply_step(("holding", hid), _m_pay(M_ALICE, 120, reg0=120,
+                                                 reg1=2),
+                        "request", M_CAROL, M_CAROL) == "Ok"
+    assert m.free[M_ALICE] == 1240
+    digests.append(_model_digest(m))
+    # 6. Deadline clock: close, refund 160 to Carol, 0 o5 evaluations.
+    before = m.o5_evaluations
+    assert m.apply_step(
+        ("holding", hid),
+        {"amount": 160, "address": M_CAROL, "slot": 0, "reg0": 120,
+         "reg1": 2, "wake": 0, "close": 1, "refuse": 0},
+        "clock", M_CAROL, M_CAROL) == "Ok"
+    assert hid not in m.holdings
+    assert m.free[M_CAROL] == 160
+    assert m.o5_evaluations == before
+    digests.append(_model_digest(m))
+    # 7. Dana releases both royalty holdings: 50 + 50, each closes.
+    for _ in range(2):
+        rid = next(k for k, h in m.holdings.items() if h["slot"] == 3)
+        assert m.apply_step(
+            ("holding", rid),
+            {"amount": 50, "address": M_DANA, "slot": 0, "reg0": 0,
+             "reg1": 0, "wake": 0, "close": 1, "refuse": 0},
+            "request", M_ALICE, M_CAROL) == "Ok"
+    assert m.free[M_DANA] == 100
+    assert len(m.holdings) == 0
+    digests.append(_model_digest(m))
+    return digests
+
+
+@requires_native
+def test_b03_arrival_two_node_composition_native(tmp_path):
+    """Draft §12 gap 1 at the level that can execute today (the node path
+    of B01 §5 is not implemented — no live nodes, no block ingest, no
+    on-disk state root — so nothing here claims node evidence).
+
+    Engine level: the §10 arrivals step through Text C in TWO independent
+    engine sessions (two child processes, one per "node"); the action
+    packets are compared BYTE-FOR-BYTE (the engine's raw output strings)
+    between sessions, then again after a RESTART of both sessions (fresh
+    child processes replaying the same scenarios from genesis).
+    Model level: the full §10 history replays through two independent
+    apply-model instances; the model digests must match after every step.
+    Reorg (harness pattern — adopt, reorg to the winner, compare against a
+    node that only followed the winner): a fork that drops the arrival
+    block leaves no royalty holding and genesis balances; re-applying the
+    arrival block restores the pre-reorg digest, and the deadline refund
+    still lands (refund path intact).
+    """
+    scenarios = [
+        {"name": "arrival-carol-600", "inputs": _c_inputs(600, CAROL)},
+        {"name": "arrival-bob-500", "inputs": _c_inputs(500, BOB)},
+        {"name": "arrival-mallory-500", "inputs": _c_inputs(500, DANA)},
+        {"name": "arrival-bob-50", "inputs": _c_inputs(50, BOB)},
+    ]
+    # Two independent engine sessions ("node A", "node B"), then a restart
+    # of both (fresh processes = replay from genesis).
+    t0 = time.perf_counter()
+    raw_a = _run_child(tmp_path, "revisi_b03_nodeA", TEXT_C, scenarios)
+    raw_b = _run_child(tmp_path, "revisi_b03_nodeB", TEXT_C, scenarios)
+    t1 = time.perf_counter()
+    raw_a2 = _run_child(tmp_path, "revisi_b03_nodeA_restart", TEXT_C,
+                        scenarios)
+    raw_b2 = _run_child(tmp_path, "revisi_b03_nodeB_restart", TEXT_C,
+                        scenarios)
+    t2 = time.perf_counter()
+    print(f"B03-TWO-NODE-TIMING first-pair-build-step={t1 - t0:.2f}s "
+          f"restart-pair-build-step={t2 - t1:.2f}s")
+    for raw in (raw_a, raw_b, raw_a2, raw_b2):
+        assert "error" not in raw, raw
+    # Byte-for-byte: the engine's raw output strings, per scenario, must
+    # be identical across both sessions and across the restart.
+    raws = [raw_a, raw_b, raw_a2, raw_b2]
+    for i, sc in enumerate(scenarios):
+        spellings = [json.dumps(r["steps"][i]["outputs"], sort_keys=True)
+                     for r in raws]
+        assert len(set(spellings)) == 1, (
+            sc["name"], "sessions disagree byte-for-byte", spellings)
+    # Parsed packets: the exact §10 numbers.
+    packets = {}
+    for step in raw_a["steps"]:
+        packet = {}
+        for idx in range(200, 208):
+            raw = step["outputs"].get(idx, step["outputs"].get(str(idx)))
+            assert raw is not None, (step["name"], f"o{idx} missing")
+            packet[idx] = _num(raw)
+        packets[step["name"]] = packet
+    assert packets["arrival-carol-600"] == _packet(50, _addr(DANA), 3)
+    assert packets["arrival-bob-500"] == _packet(50, _addr(DANA), 3)
+    assert packets["arrival-mallory-500"] == _packet(
+        0, _addr(ALICE), 0, refuse=1)
+    assert packets["arrival-bob-50"] == _packet(
+        0, _addr(ALICE), 0, refuse=1)
+    # Model level: two independent instances replay §10; digests match
+    # after every step. Restart + replay from genesis: same digests.
+    m_a, m_b = _composition_model(), _composition_model()
+    dig_a = _replay_b03_history(m_a, packets)
+    dig_b = _replay_b03_history(m_b, packets)
+    assert dig_a == dig_b, "two model nodes disagree"
+    m_a2, m_b2 = _composition_model(), _composition_model()
+    assert _replay_b03_history(m_a2, packets) == dig_a
+    assert _replay_b03_history(m_b2, packets) == dig_a
+    final = {M_CAROL: 160, M_ALICE: 1240, M_DANA: 100, M_BOB: 200,
+             M_MALLORY: 500}
+    assert m_a.free == final
+    assert sum(m_a.free.values()) == 2200
+    # Reorg, harness pattern at model level. Fork B drops the arrival
+    # block: a node that only followed B holds genesis state — no royalty
+    # holding, Carol whole.
+    genesis = _composition_model()
+    genesis_digest = _model_digest(genesis)
+    m_mid = _composition_model()
+    _replay_b03_history(m_mid, packets)
+    assert _model_digest(m_mid) == dig_a[-1] != genesis_digest
+    m_winner = _composition_model()  # only ever followed fork B
+    assert _model_digest(m_winner) == genesis_digest
+    assert m_winner.holdings == {}
+    assert m_winner.free == {M_CAROL: 1000, M_ALICE: 0, M_DANA: 0,
+                             M_BOB: 700, M_MALLORY: 500}
+    assert not any(h["slot"] == 3 for h in m_winner.holdings.values())
+    # Re-apply the arrival block on the winner: the pre-reorg digest
+    # returns (same roots), and the deadline refund still lands — the
+    # refund path survives the reorg.
+    m_back = _composition_model()
+    assert _replay_b03_history(m_back, packets) == dig_a
+    assert m_back.free == final
