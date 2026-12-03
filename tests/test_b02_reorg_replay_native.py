@@ -739,19 +739,26 @@ def test_earlier_block_prefix_replay_and_reset_baseline(temp_database, tmp_path)
 
         # The anchored replay starts at the last RESET and skips the
         # pre-RESET entry: its state is the reset baseline + post-RESET.
+        # (The anchored path begins at the last RESET entry itself.)
+        assert tj.last_reset_index(journal2.entries()) == 1
         rebuilt = _oracle_session(journal2, plan2, "b02-n4-reset")
         try:
             assert _probe_rows(rebuilt, (26, 27, 28, 29)) == \
                 _probe_rows(live2, (26, 27, 28, 29))
+            rev_rebuilt = _spec_state(rebuilt)[0]
         finally:
             rebuilt.dispose()
-        # The same journal replayed WITHOUT start-at-last-reset keeps
-        # the pre-RESET rule: proof the anchored path really skipped it.
+        # The same journal replayed WITHOUT start-at-last-reset replays
+        # THROUGH the RESET entry -- and a RESET replaces the session
+        # (replay_entries docstring: pre-RESET entries "cannot affect
+        # the evaluator"), so the pre-RESET rule still cannot leak
+        # into the answer: both paths answer from the reset baseline.
         full = _replay_prefix(journal2.entries(), journal2.fingerprints(),
                               plan2, start_at_last_reset=False)
         try:
             assert _probe_rows(full, (26, 27, 28, 29)) == \
-                {26: 7, 27: 9, 28: 5, 29: 11}
+                {26: 7, 27: 9, 28: None, 29: 11}
+            assert _spec_state(full)[0] == rev_rebuilt
         finally:
             full.dispose()
     finally:
