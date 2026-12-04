@@ -77,7 +77,12 @@ design verdict):
   P3  The activation block applies rule txs first, then the governance
       transition, then the RESET -- journal order [A, B, (A), activation,
       RESET] -- as in test_apply_block_governance_native.py +
-      test_policy_collapse_proposal.py.
+      test_policy_collapse_proposal.py. CORRECTION (run 47324551847): the
+      journal ALSO records STEP entries -- one REVISION + two STEPs per
+      rule tx (fee-query step + apply step; WorkerSession.evaluate
+      records by default), the activation revision with none, then the
+      RESET. The REVISION/RESET subsequence is the order P3 claims; the
+      steps interleave it. The tests below assert the full sequence.
 
 NOT tested here (view service does not exist): a getactiverules
 answer, spec_text() as a worker call, VIEW_UNAVAILABLE /
@@ -399,18 +404,30 @@ def test_b02_governance_reinit_dedup_native(temp_database, tmp_path):
     chain = _run_chain(tmp_path, "b02-d1",
                        [(ALICE, R_A), (BOB, R_B), (ALICE, R_A)])
     entries = chain["entries"]
+    # CORRECTION (run 47324551847): the block path journals STEP entries
+    # too -- one REVISION + two STEPs per rule tx (the fee-query step and
+    # the apply step; WorkerSession.evaluate records by default), the
+    # activation revision with none, then the RESET. The REVISION/RESET
+    # subsequence is the order P3 claims; the steps interleave it.
     assert [e.kind for e in entries] == [
-        tj.REVISION, tj.REVISION, tj.REVISION, tj.REVISION, tj.RESET], (
-        f"D1 journal order is not [A, B, A, activation, RESET]: "
-        f"{[(e.seq, e.kind) for e in entries]}")
-    assert [e.seq for e in entries] == [1, 2, 3, 4, 5]
-    apply_revs = entries[:3]
+        tj.REVISION, tj.STEP, tj.STEP,
+        tj.REVISION, tj.STEP, tj.STEP,
+        tj.REVISION, tj.STEP, tj.STEP,
+        tj.REVISION, tj.RESET], (
+        f"D1 journal order is not [A, B, A, activation, RESET] with two "
+        f"STEPs per rule tx: {[(e.seq, e.kind) for e in entries]}")
+    rev_reset = [e for e in entries
+                 if e.kind in (tj.REVISION, tj.RESET)]
+    assert [e.kind for e in rev_reset] == [
+        tj.REVISION, tj.REVISION, tj.REVISION, tj.REVISION, tj.RESET]
+    assert [e.seq for e in rev_reset] == [1, 4, 7, 10, 11]
+    apply_revs = rev_reset[:3]
     assert [e.rule_text for e in apply_revs] == [R_A, R_B, R_A]
     assert all(e.accumulate for e in apply_revs)
     assert [e.outcome for e in apply_revs] == ["ACCEPTED_CHANGED"] * 3
-    assert all(e.phase == tj.PHASE_SPECULATIVE for e in entries), (
-        [e.phase for e in entries])
-    activation = entries[3]
+    assert all(e.phase == tj.PHASE_SPECULATIVE for e in rev_reset), (
+        [e.phase for e in rev_reset])
+    activation = rev_reset[3]  # 4th REVISION (entries[9]: STEPs interleave)
     assert activation.rule_text == ACTIVATION_RULE
     assert activation.accumulate is False, (
         "an activation revision must not be recorded as part of the "
@@ -486,7 +503,8 @@ def test_b02_governance_reinit_dedup_native(temp_database, tmp_path):
     #    (N4 pattern): the anchored rebuild starts at the last RESET and
     #    the full replay THROUGH the RESET gives the same answer -- the
     #    pre-RESET third A (o26=7) cannot leak into either.
-    assert tj.last_reset_index(entries) == 4
+    assert tj.last_reset_index(entries) == 10  # 0-based index into the
+    # 11-entry journal (4th REVISION + 6 STEPs before the RESET).
     journal = chain["journal"]
     plan = chain["plan"]
     rebuilt = _oracle_session(journal, plan, "b02-d1-reset")
@@ -548,8 +566,12 @@ def test_b02_history_distinguish_native(temp_database, tmp_path):
 
     units_ab = _units(chain_ab, [ALICE, BOB])
     units_aba = _units(chain_aba, [ALICE, BOB, ALICE])
-    assert [u["journal_seq"] for u in units_ab] == [1, 2]
-    assert [u["journal_seq"] for u in units_aba] == [1, 2, 3]
+    # CORRECTION (run 47324551847): journal_seq counts the STEP entries
+    # too, so the accumulate REVISIONs sit at seqs 1, 4 (A,B) and 1, 4, 7
+    # (A,B,A) -- not 1, 2 / 1, 2, 3. The units are still keyed by their
+    # true journal seqs; the count (2 vs 3) is the distinguishing claim.
+    assert [u["journal_seq"] for u in units_ab] == [1, 4]
+    assert [u["journal_seq"] for u in units_aba] == [1, 4, 7]
     assert [u["status"] for u in units_ab] == [
         "partly_replaced", "in_force"], units_ab
     assert [u["status"] for u in units_aba] == [
@@ -566,7 +588,9 @@ def test_b02_history_distinguish_native(temp_database, tmp_path):
     chain_aa = _run_chain(tmp_path, "b02-d2-two-accounts",
                           [(ALICE, R_A), (BOB, R_A)])
     entries_aa = chain_aa["entries"]
-    assert [e.kind for e in entries_aa] == [
+    rev_reset_aa = [e for e in entries_aa
+                    if e.kind in (tj.REVISION, tj.RESET)]
+    assert [e.kind for e in rev_reset_aa] == [
         tj.REVISION, tj.REVISION, tj.REVISION, tj.RESET], (
         f"D2 two-account journal: {[(e.seq, e.kind) for e in entries_aa]}")
     revs_aa = [(e.seq, e.rule_text, e.outcome)
@@ -587,7 +611,7 @@ def test_b02_history_distinguish_native(temp_database, tmp_path):
     assert _count_conjunct(child_aa["spec"], 27, 9) == 1
     units_aa = _view_units_test_side(revs_aa, [ALICE, BOB],
                                      child_aa["spec"])
-    assert [u["journal_seq"] for u in units_aa] == [1, 2]
+    assert [u["journal_seq"] for u in units_aa] == [1, 4]
     u1, u2 = units_aa
     assert u1["status"] == "in_force", u1
     assert u1["owners"] == [ALICE, BOB] and u1["mixed"] is True, u1
