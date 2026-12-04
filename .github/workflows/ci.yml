@@ -116,5 +116,6 @@ jobs:
           tests/test_revisi_b01_two_node_native.py
           tests/test_revisi_b01_sweep_wake_native.py
           tests/test_revisi_b01_overflow_bound_native.py
+          tests/test_revisi_b01_bv64_leg_native.py
           -p no:asyncio -v
           "
