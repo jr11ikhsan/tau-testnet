@@ -547,7 +547,9 @@ def test_d5c_reset_clears_width_commitment(temp_database):
     """A1 SS5: RESET of the engine replaces the session. The N4 pattern: the
     pre-RESET rule (i12 at bv[384]) is gone with the reset baseline, so the
     conflicting-width rule applies after the RESET -- and the pre-RESET
-    behaviour (BOB -> o26=5) is gone with it.
+    behaviour (BOB -> o26=5) is gone with it. The rule's effect is probed
+    with the value the session interned as id 1 (BOB here -- see the
+    inline comment for why '0001' reads 0 after a RESET).
     """
     journal = tj.Journal(authoritative=False)
     live, plan = _d5_live(journal)
@@ -568,7 +570,25 @@ def test_d5c_reset_clears_width_commitment(temp_database):
         # ... and the conflicting-width rule now applies (fresh process).
         refused, detail = _apply_outcome(live, R_WIDTH_CONFLICT)
         assert not refused, f"post-RESET process still refuses: {detail}"
-        assert _rows_i12(live, "0001")[26] == 3
+        # The rule governs post-RESET -- but the probe input must be the
+        # value this session interned as id 1. DIAG-D5r (run 47331175873):
+        # the respawned session's allocation still carries the pre-RESET
+        # binding {'bv384:<BOB>': 1} (the mapping is shared, not
+        # per-process -- the RESET replaced the worker, not the mapping),
+        # so probing with "0001" interns it as id 2, and the guard
+        # literal 1 (bv[16], NOT shrunk -- the prepared rule's shrunk
+        # streams are []) is compared against the interned id as an
+        # integer: 2 != 1, the guard is false, o26 reads 0. Probing
+        # with BOB -- the value interned as id 1 -- matches the literal
+        # and yields o26=3. (A fresh session interns "0001" first, id 1,
+        # so it yields 3 there -- test_d5b alone control.) The width
+        # commitment is what the RESET cleared: the apply above was
+        # ACCEPTED. The mapping surviving the RESET is the shrink
+        # layer's behaviour, not a width commitment.
+        assert live.allocation.delta().get("bv384:" + BOB) == 1, (
+            live.allocation.delta())
+        assert _rows_i12(live, BOB)[26] == 3
+        assert _rows_i12(live, "0001")[26] == 0
         assert _rows_i12(live, "0001")[29] == 11
     finally:
         live.dispose()
@@ -621,7 +641,11 @@ def test_d5c_reorg_dropping_the_revision_clears_its_width(temp_database):
         # 47328817542). Probing the live session interns the key in its
         # overlay; the publish below then commits it with the exact id.
         # (o26 reads None here -- no rule mentions it yet; the probe is
-        # for the interning, not the value.)
+        # for the interning, not the value.) NOTE: the committed id for
+        # "0001" is 2, not 1 -- the with-leg already published BOB as
+        # id 1 -- so the oracle probe with "0001" reads 0 (the guard
+        # literal 1 compares against the interned id; DIAG-D5r). The
+        # effect below is probed with BOB, the value held as id 1.
         assert _rows_i12(live_without, "0001")[26] is None
         # Same publication as the "with" leg (its delta is the small
         # literals only, but the oracle reads the same committed mapping).
@@ -635,7 +659,11 @@ def test_d5c_reorg_dropping_the_revision_clears_its_width(temp_database):
         assert not refused, (
             f"oracle rebuilt from the journal WITHOUT the first rule still "
             f"refuses: {detail}")
-        assert _rows_i12(oracle_without, "0001")[26] == 3
+        # "0001" is id 2 in the committed mapping (BOB is id 1), so the
+        # guard literal 1 does not match it -- o26 reads 0. BOB is id 1,
+        # so it matches: the rule governs in the rebuilt oracle.
+        assert _rows_i12(oracle_without, "0001")[26] == 0
+        assert _rows_i12(oracle_without, BOB)[26] == 3
     finally:
         oracle_without.dispose()
 

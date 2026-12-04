@@ -118,14 +118,36 @@ from test_rule_change_requests import ALICE, BOB
 
 # --- D3/D4 rule texts (fresh, our own) ----------------------------------------
 
-# Disjunctive unit: two guarded implications, guards mutually exclusive
-# (i1=1 vs i1=2) so each probe step selects exactly one disjunct.
-# Disjunct 1: under i1=1, o26=7. Disjunct 2: under i1=2, o27=9.
-# Under any other i1 both implications are vacuous (no output forced).
+# Disjunctive unit: two guarded implications sharing ONE guard (i1=1).
+#
+# CORRECTION (run 47331175873, DIAG-D3a/D3b): the first draft used
+# mutually exclusive guards -- (i1=1 -> o26=7) || (i1=2 -> o27=9).
+# That form is a classical TAUTOLOGY: for i1=1 the second implication
+# is vacuously true, for i1=2 the first is, and for any other i1 both
+# are -- so the disjunction constrains NOTHING. The engine is right
+# to simplify it to T: the live session accepted it as ACCEPTED_NOOP
+# with spec_revision 0, and the child kept the router default spec.
+# The test was wrong, not the engine. (The two implications admitted
+# SEPARATELY do apply -- DIAG-D3a: both appear in the spec, probes
+# i1=1 -> o26=7, i1=2 -> o27=9, i1=3 -> neither -- so `->` and the
+# guards work; only their `||` combination is vacuous.)
+#
+# The corrected form shares the guard: under i1=1 the unit requires
+# (o26=7 OR o27=9) -- a real constraint (the solver must pick at
+# least one); under any other i1 both disjuncts are vacuous. The
+# displacer D (unconditional o26=3) kills the o26=7 disjunct, so after
+# U+D the surviving disjunct MUST fire under i1=1 (o27=9, forced).
+# U alone under i1=1 is disjunctive by nature: either output may
+# materialise -- the test asserts (o26=7 OR o27=9), not a specific
+# one. The A1 point-3 claim (partly_replaced + holds naming the
+# survivor) is unchanged; only the unit's shape is corrected. Whether
+# A1 point 3's premise should be restated (conjunction of implications?
+# separate implication units?) is an OPEN DESIGN QUESTION for the
+# maintainer -- this test asserts only what the engine actually does.
 R_DISJ = (
     "always ( ((i1[t]:bv[24] = { #x000001 }:bv[24]) -> "
     "(o26[t]:bv[24] = { #x000007 }:bv[24])) || "
-    "((i1[t]:bv[24] = { #x000002 }:bv[24]) -> "
+    "((i1[t]:bv[24] = { #x000001 }:bv[24]) -> "
     "(o27[t]:bv[24] = { #x000009 }:bv[24])) )."
 )
 # A rule text that reads another step: i1[t-1]. Must be refused on every
@@ -279,10 +301,10 @@ def _probe_i1(session, i1_value, streams=(26, 27)):
 
 def _disjunction_variants():
     """9 synthetic disjunctive units of the D3 shape (same guarded-
-    implication form, other streams/values). Used ONLY for the holds
-    cost measurement: the timed function is the test-side holds
-    derivation, and these exercise both its branches (surviving /
-    displaced) against the scenario's effective text."""
+    implication form with the shared guard i1=1, other streams/values).
+    Used ONLY for the holds cost measurement: the timed function is the
+    test-side holds derivation, and these exercise both its branches
+    (surviving / displaced) against the scenario's effective text."""
     variants = []
     v1s = [3, 7, 9, 11, 3, 7, 9, 11, 3]
     v2s = [9, 11, 3, 7, 9, 11, 3, 7, 9]
@@ -292,7 +314,7 @@ def _disjunction_variants():
         variants.append(
             "always ( ((i1[t]:bv[24] = { #x000001 }:bv[24]) -> "
             f"(o{s1}[t]:bv[24] = {{ #x{v1s[k]:06x} }}:bv[24])) || "
-            "((i1[t]:bv[24] = { #x000002 }:bv[24]) -> "
+            "((i1[t]:bv[24] = { #x000001 }:bv[24]) -> "
             f"(o{s2}[t]:bv[24] = {{ #x{v2s[k]:06x} }}:bv[24])) ).")
     return variants
 
@@ -451,10 +473,14 @@ def test_step_reading_rule_refused_by_screens():
 def test_b02_holds_disjunction_native(temp_database, tmp_path):
     """D3 (A1 point 3): a disjunctive unit with one disjunct displaced.
 
-    Unit U (sent by ALICE) is ``(i1=1 -> o26=7) || (i1=2 -> o27=9)``;
+    Unit U (sent by ALICE) is ``(i1=1 -> o26=7) || (i1=1 -> o27=9)``
+    -- two guarded implications sharing one guard (corrected in run 4:
+    the first draft's mutually exclusive guards made the disjunction a
+    TAUTOLOGY the engine rightly simplified to T; see R_DISJ);
     displacer D (sent by BOB) is unconditional ``o26=3``. Claim: the
-    engine still applies the surviving disjunct (o27=9 under i1=2), so
-    U reads `partly_replaced` -- never plain `replaced` -- with test-side
+    engine still applies the surviving disjunct (o27=9 under i1=1,
+    forced once o26=3 kills the first disjunct), so U reads
+    `partly_replaced` -- never plain `replaced` -- with test-side
     `holds` naming the surviving disjunct as rewritten parts under its
     owner ALICE. Holds cost for 10 units is measured test-side and
     asserted within 0.1 s x 10 = 1 s total.
@@ -462,7 +488,10 @@ def test_b02_holds_disjunction_native(temp_database, tmp_path):
     probes = [{"1": "1"}, {"1": "2"}, {"1": "3"}]
 
     # Phase 0 -- baseline (child TauInterface): U alone. The engine must
-    # accept the disjunction and apply exactly one disjunct per probe.
+    # accept the disjunction: under i1=1 it requires (o26=7 OR o27=9)
+    # -- the solver picks at least one -- and under any other i1 both
+    # disjuncts are vacuous (a mentioned-but-unfired stream reads 0, as
+    # DIAG-D3a measured for the separate implications).
     base = _run_spec_child(tmp_path, "b02-d3-base", [R_DISJ], probes)
     spec_base = base["spec"]
     assert "{ 7 }:bv[24]" in spec_base, f"U alone lost o26=7: {spec_base!r}"
@@ -470,9 +499,11 @@ def test_b02_holds_disjunction_native(temp_database, tmp_path):
     rows_base = [{int(k): (None if v is None else _num(v))
                   for k, v in row.items() if k in ("26", "27")}
                  for row in base["rows"]]
-    assert rows_base[0].get(26) == 7 and rows_base[0].get(27) is None, rows_base
-    assert rows_base[1].get(27) == 9 and rows_base[1].get(26) is None, rows_base
-    assert rows_base[2].get(26) is None and rows_base[2].get(27) is None, rows_base
+    assert rows_base[0].get(26) == 7 or rows_base[0].get(27) == 9, rows_base
+    assert rows_base[0].get(26) in (7, 0), rows_base
+    assert rows_base[0].get(27) in (9, 0), rows_base
+    assert rows_base[1] == {26: 0, 27: 0}, rows_base
+    assert rows_base[2] == {26: 0, 27: 0}, rows_base
 
     # Phase 1 -- the real block-apply path (N2 pattern): ALICE sends U,
     # BOB sends D, in one block. Both must be accepted; the journal must
@@ -503,12 +534,14 @@ def test_b02_holds_disjunction_native(temp_database, tmp_path):
         proposal.journal.verify_chain()
 
         # Behaviour: under i1=1 the o26=7 disjunct is displaced (o26=3,
-        # the displacer); under i1=2 the surviving disjunct still
-        # applies (o27=9); under i1=3 nothing is forced except o26=3.
+        # the displacer), so the surviving disjunct MUST fire (o27=9,
+        # forced -- the first disjunct is false once o26=3). Under i1=2
+        # or i1=3 both disjuncts are vacuous: only o26=3 is forced and
+        # o27 reads 0 (mentioned by the surviving disjunct, unfired).
         rows_live = {v: _probe_i1(proposal.session, v) for v in (1, 2, 3)}
-        assert rows_live[1] == {26: 3, 27: None}, rows_live
-        assert rows_live[2] == {26: 3, 27: 9}, rows_live
-        assert rows_live[3] == {26: 3, 27: None}, rows_live
+        assert rows_live[1] == {26: 3, 27: 9}, rows_live
+        assert rows_live[2] == {26: 3, 27: 0}, rows_live
+        assert rows_live[3] == {26: 3, 27: 0}, rows_live
         rev_live, _tp = _spec_state(proposal.session)
 
         # Journal side: an independent reconstruct of the same committed
@@ -536,15 +569,15 @@ def test_b02_holds_disjunction_native(temp_database, tmp_path):
     rows_child = [{int(k): (None if v is None else _num(v))
                    for k, v in row.items() if k in ("26", "27")}
                   for row in after["rows"]]
-    assert rows_child[0].get(26) == 3 and rows_child[0].get(27) is None
-    assert rows_child[1].get(26) == 3 and rows_child[1].get(27) == 9
-    assert rows_child[2].get(26) == 3 and rows_child[2].get(27) is None
+    assert rows_child[0].get(26) == 3 and rows_child[0].get(27) == 9
+    assert rows_child[1].get(26) == 3 and rows_child[1].get(27) == 0
+    assert rows_child[2].get(26) == 3 and rows_child[2].get(27) == 0
 
     # Phase 3 -- TEST-SIDE status + holds (labelled: derived here, not a
     # service). U is partly_replaced, never plain replaced; `holds`
     # names the surviving disjunct as rewritten parts under its owner
-    # ALICE, probe-confirmed under i1=2; the displaced disjunct is the
-    # o26=7 one.
+    # ALICE, probe-confirmed under i1=1 (the shared guard); the
+    # displaced disjunct is the o26=7 one.
     assert _status_test_side(R_DISJ, spec) == "partly_replaced"
     view = _holds_test_side(R_DISJ, spec, owner=ALICE, probe_rows=rows_live)
     assert view["status"] == "partly_replaced", view
