@@ -103,6 +103,9 @@ jobs:
           tests/test_authority_chain_native.py
           tests/test_b02_revision_proof_native.py
           tests/test_b02_reorg_replay_native.py
+          tests/test_b02_d1d2_governance_history_native.py
+          tests/test_b02_d3d4_holds_replay_native.py
+          tests/test_b02_d5d7_worker_width_lock_native.py
           tests/test_wallet_templates_native.py
           tests/test_rule_change_guard_native.py
           tests/test_tau_output_determinism.py
