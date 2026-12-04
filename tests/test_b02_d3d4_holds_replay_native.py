@@ -638,7 +638,12 @@ def test_b02_replay_outcome_pinning_native(temp_database):
         assert len(captured) == 3
         rev_live, _tp = _spec_state(live)
         rows_live = _probe_rows(live)
-        assert rows_live == {26: 3, 27: 9, 28: None}, rows_live
+        # CORRECTION (run 47324551847): R_NOOP_O26 is the identity
+        # `o26 = o26` (N-series), so after R_DISPLACE_1 (o26=7, o27=9) the
+        # live rows stay o26=7. The "3" first written here was a copy
+        # error from R_DISPLACE_2's value. The receipt asserts above
+        # (ACCEPTED_CHANGED then ACCEPTED_NOOP) already pin this.
+        assert rows_live == {26: 7, 27: 9, 28: None}, rows_live
     finally:
         live.dispose()
 

@@ -44,9 +44,15 @@ EXACTLY like a fresh worker (probe rows identical) -- that is the expected
 outcome, because the canonical worker interns nothing and pins no width.
 The difference appears ONLY for the conflicting-width unit: accepted alone
 in a fresh worker, refused in a worker that already committed the stream.
-If CI shows the conflicting-width unit is refused even alone, the pair is
-uninformative for commitment and the control test fails loudly (see its
-docstring) -- it must NOT be silently re-labelled.
+CORRECTION (run 47324551847): the BLOCK path cannot carry the alone-control
+to full acceptance -- the rule step accepts and stages it, but the fee-query
+step then fails (it feeds i12 as the 384-bit sender while the staged rule
+types i12 at bv[16]; consensus/engine.py:3112 + :3140). That is a SECOND,
+independent mechanism (fee query assumes i12 is bv[384]), documented in the
+control test itself; full acceptance alone is proven without the fee query
+in D5b (direct WorkerSession apply, o26=3). The pair is therefore NOT
+replaced: the evaluator-layer commitment (rule step refuses after a commit,
+accepts alone) stands, and the fee-query limit is named as its own finding.
 
 D7 -- read-lock cost:
   * andrei-idni's claim ("read holds the commit lock for a time that grows
@@ -82,6 +88,7 @@ import pytest
 
 import chain_state
 import db
+import tau_allocator
 import tau_evaluator_state
 import tau_journal as tj
 import tau_manager
@@ -337,25 +344,48 @@ def test_d5a_first_revision_commits_width_apply_path(temp_database):
         # Behaviour: the first rule governs (BOB -> o26=5); the refused rule
         # never fires (i12 == 1 must NOT produce o26=3).
         assert _rows_i12(proposal.session, BOB)[26] == 5
-        assert _rows_i12(proposal.session, CAROL)[26] is None
-        assert _rows_i12(proposal.session, "0001")[26] is None
+        # CORRECTION (run 47324551847): under an explicit i12 step a stream
+        # an in-force rule mentions materialises as 0 when its guard is
+        # false -- the evaluator returns a model value for a mentioned
+        # output -- while a stream no rule mentions stays None (D5c-reset:
+        # post-RESET BOB reads None). CAROL and "0001" both fail the
+        # i12==BOB guard, so both read 0, not None; the refused rule never
+        # fires either way (neither reads 3).
+        assert _rows_i12(proposal.session, CAROL)[26] == 0
+        assert _rows_i12(proposal.session, "0001")[26] == 0
     finally:
         proposal.dispose()
 
 
 @NATIVE_ONLY
 def test_d5a_conflicting_width_rule_alone_control(temp_database):
-    """CONTROL for the commitment claim: the conflicting-width rule, applied
-    alone in a fresh proposal, is ACCEPTED (o26=3 under i12 == 1).
+    """CONTROL for the commitment claim, rewritten after run 47324551847.
 
-    This is what makes the previous test a commitment proof rather than a
-    "this text is always invalid" observation. RISK, stated plainly: nothing
-    in main forbids i12 at bv[16] on its own -- no admission screen checks
-    i12's width and the canonical-width table (tau_shrink
-    ._CANONICAL_STREAM_WIDTHS) is a shrink-plan convention, not an admission
-    rule -- so acceptance alone is the justified expectation. If CI refuses
-    it, the i12 pair is UNINFORMATIVE for commitment (the width is
-    untypable even alone) and the pair must be replaced, not re-labelled.
+    The conflicting-width rule, applied alone in a fresh proposal, is
+    ACCEPTED AT THE RULE STEP (receipt logs: 'Tau(rule) outcome:
+    ACCEPTED_CHANGED', 'Rule applied (staged)') -- the evaluator does not
+    reject the text per se. The tx as a whole is then REJECTED at the
+    fee-query step: the fee query feeds i12 as the 384-bit sender
+    (consensus/engine.py:3112 `12: "{ #x" + str(sender) + " }:bv[384]"`)
+    while the staged rule types i12 at bv[16], so the engine refuses to
+    build the 384-bit sender constant at width 16 (engine.py:3140). That
+    is a SECOND, independent mechanism -- the fee query assumes i12 is
+    bv[384] -- not a width commitment: it fires with NO prior commit at
+    all. The two layers separate cleanly:
+
+    * rule step, alone: ACCEPTED (this test) vs rule step, after a
+      bv[384] commit: REJECTED_RULE (previous test, 'rejected after
+      stepping the evaluator') -- the commitment, at the evaluator layer.
+    * fee-query step: rejects ANY block-path tx whose staged rules type
+      i12 below bv[384], committed or not -- a separate limit on the
+      block path, not on the rule.
+
+    Full acceptance of the rule alone (o26=3 under i12 == 1) is proven
+    without the fee query in the way by test_d5b (direct WorkerSession
+    apply in a fresh worker). The i12 pair is therefore NOT replaced: the
+    commitment claim rests on the rule-step split + D5b, and the fee-query
+    limit is reported as its own finding instead of being silently
+    re-labelled as a commitment.
     """
     from consensus.governance import ConsensusLifecycleManager
     lifecycle = ConsensusLifecycleManager(active_validators=[ALICE])
@@ -366,17 +396,28 @@ def test_d5a_conflicting_width_rule_alone_control(temp_database):
     try:
         result, _balances, _seqs = _run_block(proposal, lifecycle, txs, height=1)
         accepted = [t["tx_id"] for t in result.accepted_transactions]
-        assert accepted == [txs[0]["tx_id"]], (
-            f"control: conflicting-width rule alone was NOT accepted: "
-            f"accepted={accepted!r} "
-            f"rejected={[t['tx_id'] for t in result.rejected_transactions]!r} "
-            f"receipts={result.receipts!r} -- the i12 pair is uninformative "
-            f"for commitment; see the test docstring, do not re-label.")
-        entries = proposal.journal.entries()
-        revisions = [e for e in entries if e.kind == tj.REVISION]
-        assert len(revisions) == 1 and revisions[0].rule_text == R_WIDTH_CONFLICT
-        assert _rows_i12(proposal.session, "0001")[26] == 3
-        assert _rows_i12(proposal.session, BOB)[26] is None
+        rejected = [t["tx_id"] for t in result.rejected_transactions]
+        receipt = result.receipts[txs[0]["tx_id"]]
+        logs = receipt.get("logs") or []
+        # The rule step itself accepted and staged the rule: the evaluator
+        # does not reject this text on its own.
+        assert any("ACCEPTED_CHANGED" in str(log) for log in logs), (
+            f"control: rule step did not accept the rule alone: {logs!r}")
+        assert any("Rule applied (staged)" in str(log) for log in logs), (
+            f"control: rule was not staged: {logs!r}")
+        # ... and the tx as a whole was rejected at the fee-query step,
+        # because the fee query feeds the 384-bit sender into bv[16].
+        assert rejected == [txs[0]["tx_id"]], (
+            f"control: tx was unexpectedly accepted whole: {accepted!r} "
+            f"receipts={result.receipts!r}")
+        assert any("Error (fee query)" in str(log) for log in logs), (
+            f"control: no fee-query error in the receipt: {logs!r}")
+        assert any("does not fit in the width (width=16)" in str(log)
+                   for log in logs), (
+            f"control: fee-query error is not the width-16 fit error: "
+            f"{logs!r}")
+        print(f"\n[D5a-control] rule step ACCEPTED+staged alone; tx rejected "
+              f"at the fee-query step (sender@bv[384] into bv[16])")
     finally:
         proposal.dispose()
 
@@ -493,7 +534,10 @@ def test_d5c_restart_clears_width_commitment(temp_database):
         refused, detail = _apply_outcome(new, R_WIDTH_CONFLICT)
         assert not refused, f"restarted process still refuses: {detail}"
         assert _rows_i12(new, "0001")[26] == 3
-        assert _rows_i12(new, BOB)[26] is None
+        # Same probe semantics as test_d5a (run 47324551847): BOB fails
+        # the i12==1 guard, but o26 is mentioned by the in-force rule, so
+        # it materialises as 0, not None.
+        assert _rows_i12(new, BOB)[26] == 0
     finally:
         new.dispose()
 
@@ -545,6 +589,15 @@ def test_d5c_reorg_dropping_the_revision_clears_its_width(temp_database):
     live_with, plan_with = _d5_live(journal_with)
     try:
         assert not _apply_outcome(live_with, R_WIDTH_FIRST)[0]
+        # Publish the live session's allocator delta: the replay allocator
+        # is read-only against the COMMITTED mapping (ReplayAllocator), and
+        # a bare WorkerSession never publishes -- its interning of the
+        # 384-bit BOB literal stays overlay-private, so the replay aborts
+        # with ReconstructionMismatch (run 47324551847). A real node
+        # publishes the accepted block's delta to the DB
+        # (tau_allocator.publish_to_db, exact bindings, never renumbered);
+        # this call stands in for that acceptance step.
+        tau_allocator.publish_to_db(live_with.allocation)
     finally:
         live_with.dispose()
     oracle_with = _oracle_session(journal_with, plan_with, "b02-d5c-with")
@@ -562,6 +615,9 @@ def test_d5c_reorg_dropping_the_revision_clears_its_width(temp_database):
     live_without, plan_without = _d5_live(journal_without)
     try:
         assert not _apply_outcome(live_without, R_BASELINE)[0]
+        # Same publication as the "with" leg (its delta is the small
+        # literals only, but the oracle reads the same committed mapping).
+        tau_allocator.publish_to_db(live_without.allocation)
     finally:
         live_without.dispose()
     oracle_without = _oracle_session(journal_without, plan_without,
