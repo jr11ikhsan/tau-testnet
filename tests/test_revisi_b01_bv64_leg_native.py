@@ -338,9 +338,19 @@ def test_bv64_leg_install_check_via_tau_cli(tmp_path):
     through the tau CLI (the install-check pattern). Probe-gated: the
     CLI must answer a trivially true and a trivially false probe
     differently, or this test skips (open gap) instead of failing.
-    Exactness is stated as an entailment with multiplication on both
-    sides (`o200*10000 = i202*2000`), so no division appears in the
-    conclusion; the bound (`o200 <= i202`) is the second entailment."""
+
+    Exactness is the FLOOR characterization, not an equality:
+    o200 = (i202*bps)/10000 (floor division) means
+    o200*10000 <= i202*bps < (o200+1)*10000. An equality
+    o200*10000 = i202*bps would demand no remainder (i202 % 5 == 0)
+    and is FALSE for i202=101 (o200=20: 200000 != 202000) — the CLI
+    correctly returned 'F' for that formulation in run 47387706258;
+    that was a TEST bug, not an engine result. The hypothesis bounds
+    i202 <= 16777215 so every product stays below 2^64
+    (i202*4000 <= 6.7e10) and no bv[64] wrap can falsify the
+    inequalities. The division-equality checks restate the text's own
+    assignment (sanity: the CLI parses the division the same way).
+    The bound (`o200 <= i202`) is the third entailment per text."""
     clis = _find_tau_cli()
     if not clis:
         pytest.skip("tau CLI not present in this image")
@@ -369,17 +379,33 @@ def test_bv64_leg_install_check_via_tau_cli(tmp_path):
          f"realizable always ( {body(TEXT_S64_20)} )."),
         ("realizable-S64-40",
          f"realizable always ( {body(TEXT_S64_40)} )."),
-        ("S64-20-exact", valid(
+        ("S64-20-exact-floor", valid(
+            TEXT_S64_20,
+            "((i200[t]:bv[8] = { 5 }:bv[8]) && "
+            "(i202[t]:bv[64] <= { 16777215 }:bv[64]))",
+            "((o200[t]:bv[64] * { 10000 }:bv[64] <= "
+            "i202[t]:bv[64] * { 2000 }:bv[64]) && "
+            "(i202[t]:bv[64] * { 2000 }:bv[64] < "
+            "(o200[t]:bv[64] + { 1 }:bv[64]) * { 10000 }:bv[64]))")),
+        ("S64-20-exact-div", valid(
             TEXT_S64_20, "i200[t]:bv[8] = { 5 }:bv[8]",
-            "(o200[t]:bv[64] * { 10000 }:bv[64] = "
-            "i202[t]:bv[64] * { 2000 }:bv[64])")),
+            "(o200[t]:bv[64] = (i202[t]:bv[64] * { 2000 }:bv[64]) "
+            "/ { 10000 }:bv[64])")),
         ("S64-20-bound", valid(
             TEXT_S64_20, "i200[t]:bv[8] = { 5 }:bv[8]",
             "o200[t]:bv[64] <= i202[t]:bv[64]")),
-        ("S64-40-exact", valid(
+        ("S64-40-exact-floor", valid(
+            TEXT_S64_40,
+            "((i200[t]:bv[8] = { 5 }:bv[8]) && "
+            "(i202[t]:bv[64] <= { 16777215 }:bv[64]))",
+            "((o200[t]:bv[64] * { 10000 }:bv[64] <= "
+            "i202[t]:bv[64] * { 4000 }:bv[64]) && "
+            "(i202[t]:bv[64] * { 4000 }:bv[64] < "
+            "(o200[t]:bv[64] + { 1 }:bv[64]) * { 10000 }:bv[64]))")),
+        ("S64-40-exact-div", valid(
             TEXT_S64_40, "i200[t]:bv[8] = { 5 }:bv[8]",
-            "(o200[t]:bv[64] * { 10000 }:bv[64] = "
-            "i202[t]:bv[64] * { 4000 }:bv[64])")),
+            "(o200[t]:bv[64] = (i202[t]:bv[64] * { 4000 }:bv[64]) "
+            "/ { 10000 }:bv[64])")),
         ("S64-40-bound", valid(
             TEXT_S64_40, "i200[t]:bv[8] = { 5 }:bv[8]",
             "o200[t]:bv[64] <= i202[t]:bv[64]")),
