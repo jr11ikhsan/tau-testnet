@@ -71,9 +71,17 @@ design verdict):
       to 7 (pointwise revision: the later unit changes the text at the
       point it applies; the draft's old latest-wins rule only makes
       sense on this premise).
-  P2  Re-applying an identical text with NOTHING changed in between is
-      ACCEPTED_NOOP (the receipt separates a genuine no-op from a
-      change, engine.py comment W6).
+  P2  REFUTED by run 47328817542 (was: re-applying an identical text
+      with NOTHING changed in between is ACCEPTED_NOOP). In the block
+      path a second tx carrying an identical text is ACCEPTED_CHANGED
+      (D2 two-account: ALICE then BOB send R_A, both CHANGED) -- the
+      receipt tracks the application event (a new tx was applied), not
+      text novelty. ACCEPTED_NOOP is what a rule whose application
+      cannot change the spec earns (the identity rule R_NOOP_O26, N2).
+      The duplicate labelling in units[] therefore rests on TEXT
+      identity + journal position (test-side), never on the receipt.
+      OPEN: does a same-sender immediate re-application in the block
+      path also report CHANGED, or is the second sender the trigger?
   P3  The activation block applies rule txs first, then the governance
       transition, then the RESET -- journal order [A, B, (A), activation,
       RESET] -- as in test_apply_block_governance_native.py +
@@ -476,22 +484,22 @@ def test_b02_governance_reinit_dedup_native(temp_database, tmp_path):
     senders = [ALICE, BOB, ALICE]
     revisions = [(e.seq, e.rule_text, e.outcome) for e in apply_revs]
     units = _view_units_test_side(revisions, senders, spec)
-    assert [u["journal_seq"] for u in units] == [1, 2, 3]
+    assert [u["journal_seq"] for u in units] == [1, 4, 7]
     u1, u2, u3 = units
     # First-sent A: partly_replaced -- o27=9 survives, o26=7 displaced
-    # by seq 2 (B); owner/effect/replaced_by from the first entry.
+    # by seq 4 (B); owner/effect/replaced_by from the first entry.
     assert u1["status"] == "partly_replaced", u1
     assert u1["surviving"] == ["o27[t]:bv[24] = { 9 }:bv[24]"], u1
     assert u1["displaced"] == ["o26[t]:bv[24] = { 7 }:bv[24]"], u1
     assert u1["effect"] == ["o27[t]:bv[24] = { 9 }:bv[24]"], u1
-    assert u1["replaced_by"] == [2], u1
+    assert u1["replaced_by"] == [4], u1
     assert u1["owner"] == ALICE and u1["sender"] == ALICE, u1
     # B: in force, all of it.
     assert u2["status"] == "in_force", u2
     assert u2["surviving"] == ["o26[t]:bv[24] = { 3 }:bv[24]"], u2
     assert u2["displaced"] == [] and u2["replaced_by"] == [], u2
     assert u2["owner"] == BOB, u2
-    # Duplicate A (seq 3): contributes nothing; survival credited to
+    # Duplicate A (seq 7): contributes nothing; survival credited to
     # first-sent seq 1; owner from the first entry for that exact text.
     assert u3["status"] == "replaced", u3
     assert u3["replaced_by"] == [1], u3
@@ -597,8 +605,14 @@ def test_b02_history_distinguish_native(temp_database, tmp_path):
                for e in entries_aa if e.kind == tj.REVISION
                and e.accumulate]
     assert [r[1] for r in revs_aa] == [R_A, R_A]
-    # Premise P2: the second identical submission changes nothing.
-    assert [r[2] for r in revs_aa] == ["ACCEPTED_CHANGED", "ACCEPTED_NOOP"], (
+    # P2 REFUTED (run 47328817542): the second identical submission is
+    # ACCEPTED_CHANGED, not ACCEPTED_NOOP -- in the block path the
+    # receipt tracks the application event, not text novelty. The
+    # duplicate is still a duplicate: the STORED units hold the text
+    # once (next assert), and the test-side units[] labels it `replaced`
+    # from text identity, not from the receipt.
+    assert [r[2] for r in revs_aa] == ["ACCEPTED_CHANGED",
+                                      "ACCEPTED_CHANGED"], (
         f"D2 two-account outcomes: {[r[2] for r in revs_aa]!r}")
     # The stored units hold the text once.
     assert [_ws(ln) for ln in chain_aa["app_lines"]] == [_ws(R_A)]

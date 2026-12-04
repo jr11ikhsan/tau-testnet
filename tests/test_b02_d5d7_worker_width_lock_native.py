@@ -615,6 +615,14 @@ def test_d5c_reorg_dropping_the_revision_clears_its_width(temp_database):
     live_without, plan_without = _d5_live(journal_without)
     try:
         assert not _apply_outcome(live_without, R_BASELINE)[0]
+        # Intern the probe input's key first: the oracle's probe encodes
+        # i12="0001" at the canonical bv[384] (key 'bv384:...0001'), and
+        # the read-only replay allocator refuses to mint it (run
+        # 47328817542). Probing the live session interns the key in its
+        # overlay; the publish below then commits it with the exact id.
+        # (o26 reads None here -- no rule mentions it yet; the probe is
+        # for the interning, not the value.)
+        assert _rows_i12(live_without, "0001")[26] is None
         # Same publication as the "with" leg (its delta is the small
         # literals only, but the oracle reads the same committed mapping).
         tau_allocator.publish_to_db(live_without.allocation)
