@@ -1,0 +1,42 @@
+{
+  "genesis_version": 1,
+  "network_id": "tau-livenode-k01b",
+  "protocol_version": "2.0.0",
+  "block_0": {
+    "header": {
+      "block_number": 0,
+      "previous_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "timestamp": 0,
+      "merkle_root": "0000000000000000000000000000000000000000000000000000000000000000",
+      "state_hash": "61591707ccf9e520fb8bc20c12f878e396745527cab48ade5a40065ccd1b06ed",
+      "proposer_pubkey": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "transactions": [],
+    "consensus_proof": {},
+    "hash": "f5d994cc54717145830da75b3d8d296dbfc442889b84aad91f4f268e62c134af"
+  },
+  "consensus_rules": "# Tau-Driven Consensus v1 Interface\n#\n# i6: Block height\n# i7: Block timestamp\n# i8: Proposer identity (yid)\n# i9: Previous block hash (yid)\n# i10: Host proof validity (1 for valid, 0 for invalid)\n# i11: Claims summary (yid)\n#\n# o6: Block validity\n# o7: Proposer eligibility\n\n# Initial V1 Rule:\n# All authorized proposals handled by host PoA are considered eligible (o7 = 1)\n# Blocks are valid strictly if the host cryptographically verifies the proof (o6 = i10)\nalways (\n    o6[t]:bv[16] = i10[t]:bv[16] &&\n    o7[t]:bv[16] = { 1 }:bv[16]\n &&\n    o9[t]:bv[24] = { #x00000a }:bv[24]\n)\n",
+  "application_rules": "((!(i0[t] = 0)) ? ( u[t] = i0[t] && o0[t] = 0 ) : o0[t] = 1)\n",
+  "accounts_state": {
+    "f427fbf4cb8cc5ebcfc50add98ba574b94c03b1e32626e2e50cf60ba5e0a6d0c42d3ed702c2e0eeef7fae29bc4f3d2f9": 1000000,
+    "8e7bb4c3e306117b06a19e209adb62b24b17cdc278e184fed10dc475552758b5fbc96bdddce5b27a83d5eb2dc4bbe657": 10000,
+    "ab86d2f93abed25a5d676dbc6f0196d4bea1b377254bd63350f97b254b3b0b6aca36e407d50ad2d26abd6ec625e14cac": 10000,
+    "87c1eb5b0ed80bb4c511bdbbacab86c6c30e4efb96ce6356f87e5af95db834950f58236fb4bd1e213e8525ea3b62673a": 0
+  },
+  "consensus_meta": {
+    "proof_scheme": "bls_header_sig",
+    "fork_choice_scheme": "height_then_hash",
+    "input_contract_version": 1,
+    "active_validators": [
+      "9210ccbe817572487f47b25f312674bfa982b1b55dca8b0f6fc710a84682c2269624ab3b450dd487850627e719020308"
+    ],
+    "pending_updates": [],
+    "vote_records": [],
+    "activation_schedule": [],
+    "checkpoint_references": [],
+    "mechanism_specific_metadata": {
+      "vote_quorum": "supermajority",
+      "retractable_transfers_root": "227f3389139ae7138cc8900312e884a77597a0e22a8c8604a63305a4c92c6131"
+    }
+  }
+}
