@@ -219,10 +219,15 @@ def _arrival_whole(a, b, amount):
     return True
 
 
-# Band vectors: bv[384] addresses as 96-hex (the engine's input spelling
-# for wide streams); small widths as decimals.
-S_FIRE = {"200": "5", "202": "7", "233": PUB["alice"]}
-A_FIRE = {"200": "1", "205": "1", "202": "7", "213": PUB["alice"]}
+# Band vectors: bv[384] addresses in the engine's own literal spelling —
+# "{ #x<hex> }:bv[384]" (consensus/engine.py:1848-1849 _transfer_input_map
+# i3/i4, and :1851/:3015 i12). A bare hex pubkey is NOT a valid Tau value:
+# run 3 fed PUB["alice"] raw and admission refused the step at sendtx
+# ("Syntax Error: Unexpected 'd' at 1:3 (3): 86d") — the parser read "86"
+# as a decimal, then choked on 'd'. Small widths stay decimal strings.
+_ADDR = lambda hexkey: "{ #x%s }:bv[384]" % PUB[hexkey]
+S_FIRE = {"200": "5", "202": "7", "233": _ADDR("alice")}
+A_FIRE = {"200": "1", "205": "1", "202": "7", "213": _ADDR("alice")}
 NEITHER = {"200": "0"}
 
 

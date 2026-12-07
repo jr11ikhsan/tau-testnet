@@ -208,14 +208,14 @@ def test_lane1sat_prio_min_single_formula_accepted(tmp_path):
 
 @requires_native
 def test_lane1sat_s2_a2_single_formula_measured(tmp_path):
-    """MEASUREMENT (unpinned): S2+A2 discriminates the engine's check
-    model. Existential SAT => builds (i233=i231 is a possible input);
-    per-input consistency => refused (o201=i233 vs o201=i231 under
-    i200=5). Either verdict is decisive and is logged here; pin it only
-    after this run measures it."""
+    """PINNED (run 3, 7 Des 2026): S2+A2 is refused at interpreter
+    creation with the same UNSAT signature as S1+A1 — "Specification
+    part reduces to false". The engine's check is per-input consistency,
+    not existential SAT: o201=i233 vs o201=i231 under i200=5 cannot both
+    hold, so the pair does not build. Run 3 measured built=False with
+    the identical error; this test now pins that verdict."""
     got = _probe_build(tmp_path, "lane1sat-s2a2", S2A2_CONJ)
-    _log(f"BUILD S2A2_CONJ measured: built={got.get('built')} error={got.get('error')!r}")
-    assert "built" in got and isinstance(got["built"], bool), (
-        f"S2+A2 probe returned no decisive verdict: {got}")
-    if not got["built"]:
-        assert got.get("error"), "rejection without an error string"
+    _log(f"BUILD S2A2_CONJ {got}")
+    assert got.get("built") is False, f"S2+A2 built unexpectedly: {got}"
+    assert "reduces to false" in got.get("error", ""), (
+        f"S2+A2 rejection is not the known UNSAT error: {got}")
