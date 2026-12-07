@@ -46,10 +46,23 @@ MAX_OFFER_WINDOW_BLOCKS = 100_000
 MAX_CLAUSE_COMPARISONS = 32
 MAX_CLAUSE_DEPTH = 32
 # Output streams an offered clause may target. o5 is the user-policy stream:
-# 1 = allow, 0 = block, absent = allow.
+# 1 = allow, 0 = block, absent = allow. o24 is the payout stream and o29 the
+# grant stream (Bounty 01 Stage A): a clause published for one of these
+# streams is the production registration path for payout and grant policy --
+# the node's payout admission and grant admission already look the clause up
+# by (owner, stream); widening this table is what lets a user register one.
 ALLOWED_TARGET_STREAMS: Dict[int, Dict[str, Any]] = {
     tau_defs.USER_POLICY_STREAM_INDEX: {"width": 24},
+    24: {"width": 24},
+    29: {"width": 64},
 }
+
+# The payout clause family: o20 (leg count) plus the leg pair streams
+# o21..o36, plus o37, the fire verdict stream the payout evaluator reads
+# (consensus/payouts.py: FIRE_VERDICT_STREAM). A clause writing only
+# streams from this set, with o20 present, is filed under the payout
+# stream (24) by validate_clause_target.
+PAYOUT_CLAUSE_STREAMS = frozenset(range(20, 38))
 
 
 # Streams a clause may never write: consensus-owned verdicts and fees, plus the
@@ -223,6 +236,13 @@ def validate_clause_target(body: str) -> int:
     streams = clause_output_streams(body)
     if not streams:
         raise RuleOfferShapeError("rule body writes no output stream")
+    # A payout clause is one logical clause spread over the leg streams:
+    # o20 is the leg count and o21..o36 the (amount, recipient) leg pairs.
+    # The registry files it under the payout stream (24), which is the key
+    # payout admission and execution look up. The leg count must be present:
+    # a body writing leg streams without it is not a payout clause.
+    if set(streams) <= PAYOUT_CLAUSE_STREAMS and 20 in streams:
+        return 24
     if len(streams) > 1:
         raise RuleOfferShapeError(
             "rule body must write exactly one output stream, found "
