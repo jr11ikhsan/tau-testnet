@@ -82,6 +82,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -103,7 +104,8 @@ BASE_FEE = 10
 GENESIS_BALANCE = 100000
 MAIN_HEIGHT = 10
 FORK_TRANSFERS = 11  # fork length 12 (1 rule + 11 transfers) > main 10
-SCALE_TRANSFERS = 48  # fork tip 12 -> height 60
+FORK2_TRANSFERS = 13  # fork2 length 14 (1 rule + 13 transfers) > fork 12
+SCALE_TRANSFERS = 48  # fork2+payment tip 16 -> height 64
 SCALE_CHUNK = 15
 
 # Small distinct BLS secret keys for this lane only.
@@ -130,13 +132,23 @@ MAIN_BALANCES = {"carol": 99470, "alice": 100700, "bob": 99560,
                  "dana": 99670, "erin": 100500, "minerA": 100}
 FORK_BALANCES = {"carol": 99990, "alice": 101100, "bob": 99340,
                  "dana": 99450, "erin": 100000, "minerA": 120}
+# fork2: R1 + 13 transfers (bob 7x, dana 6x) from genesis.
+FORK2_BALANCES = {"carol": 99990, "alice": 101300, "bob": 99230,
+                  "dana": 99340, "erin": 100000, "minerA": 140}
+# Drain block (height 15): the readmitted orphans R2 + marker land.
+DRAIN_BALANCES = {"carol": 99470, "alice": 101300, "bob": 99230,
+                  "dana": 99340, "erin": 100500, "minerA": 160}
+# Payment block (height 16): erin -> alice 100, fee 10 (erin pays).
+PAYMENT_BALANCES = {"carol": 99470, "alice": 101400, "bob": 99230,
+                    "dana": 99340, "erin": 100390, "minerA": 170}
 # minerA is credited the 10/tx fee of every tx in the canonical blocks
 # (consensus/engine.py:3192: beneficiary = fee_beneficiary or proposer),
-# NOT 10/block: main 10 txs -> 100, fork 12 txs -> 120, scale 62 txs
-# (60 scale + re-mined R2 + re-mined marker) -> 620. Lane A's "10/block"
-# reading was indistinguishable there (1 tx/block); this lane separates it.
-SCALE_BALANCES = {"carol": 99470, "alice": 105900, "bob": 96700,
-                  "dana": 96810, "erin": 100500, "minerA": 620}
+# NOT 10/block: main 10 txs -> 100, fork 12 txs -> 120, fork2 14 -> 140,
+# scale chain 65 txs (14 fork2 + 2 drain + 1 payment + 48 scale) -> 650.
+# Lane A's "10/block" reading was indistinguishable there (1 tx/block);
+# this lane separates it (drain block holds 2 txs, +20).
+SCALE_BALANCES = {"carol": 99470, "alice": 106200, "bob": 96590,
+                  "dana": 96700, "erin": 100390, "minerA": 650}
 
 
 def _bindings_dir():
@@ -573,23 +585,29 @@ def _assert_full_match(a, b, what, links_must_match=True):
     CONTENT (seq, kind, rule_text, inputs, target, outcome, result_fp --
     all columns except `link`).
 
-    The `link` hash chain is compared only between nodes that reached the
-    head by the SAME commit history (links_must_match=True): a link chain
-    continues the node's own prior committed journal (proposal journal
-    start_prev = committed head link, tau_authority.py:408-416), and a
-    pure extension commits blocks "the way a locally built one is"
-    (chain_state.py reorg_to, extension branch) while a full rebuild after
-    a reorg resets the committed journal and re-commits genesis
+    The `link` hash chain carries a FLAVOR set by how the node's genesis
+    journal rows were committed -- NOT by its history (corrected in run 6;
+    the earlier "same commit history" reading was wrong). A node's genesis
+    rows come from exactly one of two paths: the fresh boot's in-process
+    startup, or the worker rebuild that follows a full reorg
     (chain_state.py:1299 reset_committed_journal + rebuild_genesis;
-    Journal(start_prev), tau_journal.py:293). So two nodes at the same head
-    share links ONLY if their histories coincide: fresh-mined and
-    fresh-caught-up (C == E), reorged-from-the-same-prior-head (A == D),
-    never a fresh node vs a reorged node (F vs A differ from row 1 even
-    though F replayed A's exact blocks). That divergence is MEASURED
-    (links_must_match=False asserts the chains differ), not hidden: it is
-    why journal CONTENT + result_fp, not link/journal_head, is the
-    comparable journal quantity across nodes (cf. marox-cyber's 15/15
-    result_fp)."""
+    tau_authority._commit_genesis builds `Journal(authoritative=False)`
+    with start_prev=None, tau_authority.py:669, and the worker records
+    the genesis rules with its own phase/identity -- content_digest,
+    tau_journal.py:236-244, hashes phase/accumulate/units/identity.id
+    into the link). The rebuilt flavor is DETERMINISTIC across runs and
+    nodes (row 1 link fea7d9fd424d2657 in runs 2, 4, 6); the fresh flavor
+    is equally deterministic (row 1 link 4f02e67e5adfd344). So two nodes at
+    the same head share links IFF their genesis rows came from the same
+    path: fresh-mined/caught-up (C == E == F's flavor) or rebuilt
+    (A == D == G, even though G rebuilt once from main-5 while A rebuilt
+    twice, from main and from fork1). A pure extension never changes the
+    flavor: it continues the node's own journal. A full rebuild flips the
+    flavor fresh -> rebuilt, permanently. The cross-flavor divergence is
+    MEASURED (links_must_match=False asserts the chains differ), not
+    hidden: it is why journal CONTENT + result_fp, not link/journal_head,
+    is the comparable journal quantity across nodes (cf. marox-cyber's
+    15/15 result_fp)."""
     assert a.head()["block_hash"] == b.head()["block_hash"], (
         f"{what}: head differs A={a.head()['block_hash'][:16]} "
         f"B={b.head()['block_hash'][:16]}")
@@ -706,7 +724,7 @@ def chain(tmp_path_factory):
            "tx_marker": txs[2]}
     yield ctx
     for node in (ctx.get("f"), ctx.get("e"), ctx.get("d"), ctx.get("c"),
-                 ctx.get("b"), a):
+                 ctx.get("h"), ctx.get("g"), ctx.get("b"), a):
         if node is not None:
             try:
                 node.stop()
@@ -751,6 +769,7 @@ def test_01_l2_b02_catchup_fresh_node_main_chain(chain):
     chain["d"] = d
     main_blocks = _canonical_chain(a)
     assert len(main_blocks) == MAIN_HEIGHT
+    chain["main_blocks"] = main_blocks
     tx_total = sum(len(b.get("tx_ids") or []) for b in main_blocks)
     rule_total = 2  # R1 + R2 (the only rule txs on the main chain)
     t0 = time.time()
@@ -892,11 +911,226 @@ def test_02_l2_b02_catchup_under_reorg(chain):
                       "relay_d_seconds": relay_d_s}
 
 
-def test_03_l2_b02_catchup_fresh_node_fork_only(chain):
+def test_03_l2_b02_catchup_reorg_payment_in_flight(chain):
+    """THE COMBINATION (strategy 21:26 WIB): a fresh node G catching up
+    WHILE the chain reorgs a second time WITH a payment in flight.
+
+    Neither 77/77 (reorg via p2p, no from-zero catch-up) nor 15/15
+    (journal/reorg, no fresh-node catch-up) proves this combination.
+    Sequence, all measured:
+    1. G boots genesis-only and ingests MAIN blocks 1..5 (mid-catch-up,
+       height 5 -- it has seen NEITHER the fork NOR the reorg yet).
+    2. H (fresh, never saw main) builds fork2 from genesis: R1 + 13
+       transfers, height 14 > fork 12.
+    3. DURING A's ingest of fork2, Erin (seq 0, valid at both heads)
+       submits a transfer to A from a thread. Pinned expectation from
+       L2's live measurement: the RPC sendtx DURING the ingest is
+       rejected TX_REJECTED (the rebuild holds the authoritative worker).
+    4. A reorgs to fork2 (height 14). The mempool must hold exactly the
+       two readmitted orphans (R2 + marker) -- nothing else.
+    5. Drain mine on A: one block packing R2 + marker (height 15).
+       The orphaned rule re-installs: tip flips back o31 5 -> 2.
+    6. Payment: Erin re-sends (seq still 0) to A -> ok; mined alone
+       (height 16). Erin -110 / Alice +100 exactly once.
+    7. G catches up: relay from A delivers fork2 + drain + payment
+       blocks; G reorgs from main-5 to height 16 and must match A fully
+       (head/state_hash/balances/rules/journal CONTENT, links INCLUDED:
+       G rebuilt its journal just as A did, so both carry the rebuilt
+       link flavor -- see _assert_full_match).
+    8. No double settlement anywhere: the during-ingest rejected tx is
+       in NO canonical block and NOT in the mempool; the payment tx is
+       in canonical blocks EXACTLY once; R2/marker exactly once each.
+    """
+    a = chain["a"]
+    # 1. G mid-catch-up: main blocks 1..5 only.
+    g, boot_g = _boot_fresh(chain, "G")
+    chain["g"] = g
+    main_blocks = chain["main_blocks"]
+    assert len(main_blocks) == MAIN_HEIGHT
+    t_catchup0 = time.time()
+    res = g.probe("ingest", blocks=main_blocks[:5], peer="catchup-main-part",
+                  timeout=600)
+    assert res.get("ingested") == 5, f"G ingested {res.get('ingested')}, not 5"
+    assert g.height() == 5, f"G height is {g.height()}, not 5"
+    assert g.head()["block_hash"] == main_blocks[4]["block_hash"], (
+        "G head is not main block 5")
+    _log(f"CATCHUP-G PART height={g.height()} "
+         f"head={g.head()['block_hash'][:16]} ingest_seconds={res.get('seconds')}")
+    # 2. H builds fork2 from genesis (never saw main or fork1).
+    h, boot_h = _boot_fresh(chain, "H")
+    chain["h"] = h
+    res = _send_rule(h, "carol", R1)
+    assert res.get("status") == "ok", f"fork2 rule R1 sendtx rejected: {res}"
+    mined, status = _mine_if_pending(h)
+    assert mined is not None, f"fork2 rule R1 mine failed: {status}"
+    sender = "bob"
+    for i in range(FORK2_TRANSFERS):
+        res = _send_transfer(h, sender, "alice", 100)
+        assert res.get("status") == "ok", (
+            f"fork2 transfer {i} from {sender} rejected: {res}")
+        mined, status = _mine_if_pending(h)
+        assert mined is not None, f"fork2 transfer {i} mine failed: {status}"
+        sender = "dana" if sender == "bob" else "bob"
+    assert h.height() == 1 + FORK2_TRANSFERS, (
+        f"fork2 height is {h.height()}, not {1 + FORK2_TRANSFERS}")
+    fork2_blocks = _canonical_chain(h)
+    assert len(fork2_blocks) == 1 + FORK2_TRANSFERS
+    assert h.balances() == FORK2_BALANCES, (
+        f"fork2 balances are {h.balances()}, not pre-registered {FORK2_BALANCES}")
+    assert len(h.journal()) == 22, (
+        f"fork2 journal rows are {len(h.journal())}, not 22")
+    assert _revision_texts(h) == [R1]
+    _log(f"FORK2 built on H: height={h.height()} "
+         f"head={h.head()['block_hash'][:16]} balances={h.balances()} "
+         f"journal_rows={len(h.journal())}")
+    chain["fork2_blocks"] = fork2_blocks
+    # 3. During-ingest payment: Erin submits while A ingests fork2.
+    during = {}
+
+    def _send_during():
+        time.sleep(0.3)
+        t0 = time.time()
+        res = _send_transfer(a, "erin", "alice", 100)
+        during["t_start"] = t0
+        during["t_end"] = time.time()
+        during["res"] = res
+        during["tx"] = _tx_hash(res)
+
+    t_ingest_start = time.time()
+    sender_thread = threading.Thread(target=_send_during)
+    sender_thread.start()
+    relayed = a.probe("ingest", blocks=fork2_blocks, peer="catchup-fork2-H",
+                      timeout=600)
+    t_ingest_end = time.time()
+    sender_thread.join(timeout=120)
+    assert not sender_thread.is_alive(), "during-reorg sender thread hung"
+    ingest_seconds = relayed.get("seconds")
+    during_flag = (during["t_start"] >= t_ingest_start
+                   and during["t_start"] <= t_ingest_end)
+    _log(f"REORG2-A ingest ingested={relayed.get('ingested')} "
+         f"seconds={ingest_seconds} head_after={a.head()['block_hash'][:16]} "
+         f"height={a.height()}")
+    _log(f"PAYMENT-IN-FLIGHT during_ingest={during_flag} "
+         f"send_start_offset={round(during['t_start'] - t_ingest_start, 3)}s "
+         f"send_latency={round(during['t_end'] - during['t_start'], 3)}s "
+         f"verdict={during['res'].get('status')} "
+         f"code={(during['res'].get('error') or {}).get('code')} "
+         f"tx={str(during['tx'])[:16]}")
+    assert a.head()["block_hash"] == h.head()["block_hash"], (
+        "A did not reorg onto fork2")
+    assert a.height() == 1 + FORK2_TRANSFERS
+    assert during_flag, "the Erin send did NOT land inside the ingest window"
+    assert during["res"].get("status") == "error", (
+        f"during-reorg sendtx was NOT rejected: {during['res']!r}")
+    assert (during["res"].get("error") or {}).get("code") == "TX_REJECTED", (
+        f"during-reorg sendtx code is not TX_REJECTED: {during['res']!r}")
+    # 4. Mempool after the second reorg: exactly the two orphans.
+    mempool_hashes = {t["tx_hash"] for t in a.mempool()}
+    _log(f"REORG2 mempool_A count={len(mempool_hashes)} "
+         f"has_tx_r2={chain['tx_r2'] in mempool_hashes} "
+         f"has_tx_marker={chain['tx_marker'] in mempool_hashes} "
+         f"has_erin_during={during['tx'] in mempool_hashes}")
+    assert mempool_hashes == {chain["tx_r2"], chain["tx_marker"]}, (
+        f"mempool after fork2 reorg is not exactly the two orphans: "
+        f"{sorted(mempool_hashes)!r}")
+    assert during["tx"] not in mempool_hashes
+    # 5. Drain mine: R2 + marker land (height 15). Tip flips back.
+    mined, status = _mine_if_pending(a)
+    assert mined is not None, f"drain mine failed: {status}"
+    assert a.height() == 1 + FORK2_TRANSFERS + 1, (
+        f"height after drain is {a.height()}, not {1 + FORK2_TRANSFERS + 1}")
+    drain_txs = a.head().get("tx_ids") or []
+    assert chain["tx_r2"] in drain_txs and chain["tx_marker"] in drain_txs, (
+        f"drain block does not pack both orphans: "
+        f"{[str(t)[:16] for t in drain_txs]}")
+    bal_drain = a.balances()
+    acc_drain = _accumulation(a)
+    _log(f"DRAIN height={a.height()} balances={bal_drain} "
+         f"acc o31={acc_drain['o31']} o32={acc_drain['o32']} "
+         f"always={acc_drain['always']} fold={_fold_accumulation(acc_drain)} "
+         f"journal_rows={len(a.journal())}")
+    assert bal_drain == DRAIN_BALANCES, (
+        f"drain balances are {bal_drain}, not pre-registered {DRAIN_BALANCES}")
+    assert acc_drain["o31"] == [2, 5] and acc_drain["o32"] == [11]
+    assert acc_drain["always"] == 6
+    assert _fold_accumulation(acc_drain) == {31: 2, 32: 11}
+    assert len(a.journal()) == 26
+    assert _revision_texts(a) == [R1, R2]
+    # 6. Payment: Erin re-sends (seq still 0) -> ok, mined alone (h16).
+    res = _send_transfer(a, "erin", "alice", 100)
+    assert res.get("status") == "ok", f"payment sendtx rejected: {res}"
+    tx_pay = _tx_hash(res)
+    mined, status = _mine_if_pending(a)
+    assert mined is not None, f"payment mine failed: {status}"
+    assert a.height() == 1 + FORK2_TRANSFERS + 2
+    pay_txs = a.head().get("tx_ids") or []
+    assert pay_txs == [tx_pay], (
+        f"payment block does not hold exactly the payment tx: {pay_txs!r}")
+    bal_pay = a.balances()
+    _log(f"PAYMENT mined height={a.height()} tx={str(tx_pay)[:16]} "
+         f"balances={bal_pay} journal_rows={len(a.journal())}")
+    assert bal_pay == PAYMENT_BALANCES, (
+        f"payment balances are {bal_pay}, not pre-registered {PAYMENT_BALANCES}")
+    assert len(a.journal()) == 27
+    chain["tx_pay"] = tx_pay
+    chain["tx_erin_during"] = during["tx"]
+    # 7. G catches up across the reorg boundary.
+    t1 = time.time()
+    relayed_g = _relay(a, g)
+    total_catchup_s = round(time.time() - t_catchup0, 3)
+    _log(f"CATCHUP-G relay ingested={relayed_g.get('ingested')} "
+         f"seconds={relayed_g.get('seconds')} head={g.head()['block_hash'][:16]} "
+         f"height={g.height()} total_catchup_s={total_catchup_s} "
+         f"boot_seconds={boot_g}")
+    assert g.head()["block_hash"] == a.head()["block_hash"], (
+        "G did not catch up to the fork2+payment head")
+    assert g.height() == 1 + FORK2_TRANSFERS + 2
+    _assert_full_match(g, a, "catchup-G-vs-A", links_must_match=True)
+    acc_g = _accumulation(g)
+    _log(f"CATCHUP-G MATCH head={g.head()['block_hash'][:16]} "
+         f"state_hash={str(g.state_hash())[:16]} height={g.height()} "
+         f"balances={g.balances()} acc o31={acc_g['o31']} "
+         f"o32={acc_g['o32']} always={acc_g['always']} "
+         f"fold={_fold_accumulation(acc_g)} "
+         f"journal_rows={len(g.journal())} "
+         f"journal_tail={g.journal_tail()}")
+    assert acc_g["o31"] == [2, 5] and acc_g["o32"] == [11]
+    assert acc_g["always"] == 6
+    assert len(g.journal()) == 27
+    assert _revision_texts(g) == [R1, R2]
+    # 8. No double settlement anywhere: count each tx in canonical blocks.
+    def _count_in_canon(node, tx):
+        return sum(1 for b in _canonical_chain(node)
+                   if tx in (b.get("tx_ids") or []))
+
+    assert _count_in_canon(a, tx_pay) == 1
+    assert _count_in_canon(g, tx_pay) == 1
+    assert _count_in_canon(h, tx_pay) == 0
+    assert _count_in_canon(a, during["tx"]) == 0, (
+        "the during-ingest rejected tx IS in a canonical block")
+    assert _count_in_canon(g, during["tx"]) == 0
+    assert _count_in_canon(a, chain["tx_r2"]) == 1
+    assert _count_in_canon(a, chain["tx_marker"]) == 1
+    assert _count_in_canon(g, chain["tx_r2"]) == 1
+    assert _count_in_canon(g, chain["tx_marker"]) == 1
+    _log(f"DOUBLE-SETTLEMENT-CHECK pay_on_A={_count_in_canon(a, tx_pay)} "
+         f"pay_on_G={_count_in_canon(g, tx_pay)} "
+         f"rejected_on_A={_count_in_canon(a, during['tx'])} "
+         f"r2_on_A={_count_in_canon(a, chain['tx_r2'])} "
+         f"marker_on_A={_count_in_canon(a, chain['tx_marker'])}")
+    chain["catchup_g"] = {"ingested_part": 5,
+                          "relay_seconds": relayed_g.get("seconds"),
+                          "total_catchup_seconds": total_catchup_s,
+                          "boot_seconds": boot_g}
+
+
+def test_04_l2_b02_catchup_fresh_node_fork_only(chain):
     """Fresh node E, which NEVER saw the main chain, ingests the fork blocks
     only and must arrive at the fork tip with journal/balances/rules_state
-    identical to C — the right head without ever seeing the losing branch."""
-    a, c = chain["a"], chain["c"]
+    identical to C — the right head without ever seeing the losing branch.
+    (Runs after test_03; A has since moved to the fork2+payment head, so E
+    compares against C only.)"""
+    c = chain["c"]
     e, boot_e = _boot_fresh(chain, "E")
     chain["e"] = e
     fork_blocks = chain["fork_blocks"]
@@ -915,7 +1149,6 @@ def test_03_l2_b02_catchup_fresh_node_fork_only(chain):
     assert e.head()["block_hash"] == c.head()["block_hash"], (
         "E did not arrive at the fork tip")
     _assert_full_match(e, c, "catchup-E-vs-C", links_must_match=True)
-    _assert_full_match(e, a, "catchup-E-vs-A", links_must_match=False)
     acc_e = _accumulation(e)
     _log(f"CATCHUP-E MATCH head={e.head()['block_hash'][:16]} "
          f"state_hash={str(e.state_hash())[:16]} height={e.height()} "
@@ -934,12 +1167,12 @@ def test_03_l2_b02_catchup_fresh_node_fork_only(chain):
                           "txs": tx_total, "rules": 1}
 
 
-def test_04_l2_b02_catchup_scale_sixty_blocks(chain):
-    """Scale: A extends the fork by 48 transfers (height 60); a fresh node
-    F ingests all 60 blocks in chunks of 15. Measured: per-chunk ingest
-    seconds and full equality with A. The time is a full-ingest+apply
-    wall-time datapoint, NOT the same metric as nikifers85's rules-only
-    replay table."""
+def test_05_l2_b02_catchup_scale_sixtyfour_blocks(chain):
+    """Scale: A extends the fork2+payment tip (height 16) by 48 transfers
+    (height 64); a fresh node F ingests all 64 blocks in chunks of 15.
+    Measured: per-chunk ingest seconds and full equality with A. The time
+    is a full-ingest+apply wall-time datapoint, NOT the same metric as
+    nikifers85's rules-only replay table."""
     a = chain["a"]
     sender = "bob"
     for i in range(SCALE_TRANSFERS):
@@ -949,21 +1182,20 @@ def test_04_l2_b02_catchup_scale_sixty_blocks(chain):
         mined, status = _mine_if_pending(a)
         assert mined is not None, f"scale transfer {i} mine failed: {status}"
         sender = "dana" if sender == "bob" else "bob"
-    assert a.height() == 60, f"height after scale is {a.height()}, not 60"
+    assert a.height() == 64, f"height after scale is {a.height()}, not 64"
     bal = a.balances()
     _log(f"SCALE built height={a.height()} "
          f"head={a.head()['block_hash'][:16]} balances={bal} "
          f"journal_rows={len(a.journal())}")
     assert bal == SCALE_BALANCES, (
         f"scale balances are {bal}, not pre-registered {SCALE_BALANCES}")
-    assert len(a.journal()) == 72, (
-        f"scale journal rows are {len(a.journal())}, not 72 "
-        f"(20 fork + re-mined R2 block x 3 rows + re-mined marker 1 step "
-        f"+ 48 scale transfer steps)")
+    assert len(a.journal()) == 75, (
+        f"scale journal rows are {len(a.journal())}, not 75 "
+        f"(27 fork2+payment + 48 scale transfer steps)")
     f, boot_f = _boot_fresh(chain, "F")
     chain["f"] = f
     all_blocks = _canonical_chain(a)
-    assert len(all_blocks) == 60
+    assert len(all_blocks) == 64
     tx_total = sum(len(b.get("tx_ids") or []) for b in all_blocks)
     t0 = time.time()
     total, times = _ingest_in_chunks(f, all_blocks, SCALE_CHUNK,
@@ -974,19 +1206,19 @@ def test_04_l2_b02_catchup_scale_sixty_blocks(chain):
          f"ingest_sum_s={round(sum(times or [0]), 3)} "
          f"total_seconds={total_s} boot_seconds={boot_f} "
          f"head={f.head()['block_hash'][:16]} height={f.height()}")
-    assert total == 60, f"F ingested {total} blocks, not 60"
-    # 62 txs, not 60: the 60 scale transfers PLUS the re-mined orphans
-    # (R2 + marker) that the first scale block packed in.
-    assert tx_total == 62, f"60-block chain txs are {tx_total}, not 62"
+    assert total == 64, f"F ingested {total} blocks, not 64"
+    # 65 txs: 14 fork2 + 2 drain + 1 payment + 48 scale transfers.
+    assert tx_total == 65, f"64-block chain txs are {tx_total}, not 65"
     assert f.head()["block_hash"] == a.head()["block_hash"], (
         "F did not catch up to A's 60-block head")
-    # The readmitted orphans were re-mined during the scale phase (they
-    # are valid txs on the fork tip: R2 carol seq 1, marker carol seq 2).
-    # Re-mining R2 flips the tip BACK: o31 returns to 2, always 5 -> 6.
-    # This is the durability answer to the reorg's tip change (cf. L2
-    # test_05: recorded, not pre-judged): the reorg's tip change does NOT
-    # survive re-mining of the orphaned rule. The marker transfer settles
-    # exactly ONCE, on the winning chain -- not a double settlement.
+    # The readmitted orphans were re-mined in test_03's drain block
+    # (height 15), not during the scale phase: the scale mempool held no
+    # orphans. Re-mining R2 flipped the tip BACK: o31 returns to 2,
+    # always 5 -> 6. This is the durability answer to the reorg's tip
+    # change (cf. L2 test_05: recorded, not pre-judged): the reorg's tip
+    # change does NOT survive re-mining of the orphaned rule. The marker
+    # transfer settles exactly ONCE, on the winning chain -- not a double
+    # settlement.
     canon_after = _canonical_tx_ids(a)
     assert chain["tx_r2"] in canon_after, (
         "orphaned rule-R2 tx was NOT re-mined during the scale phase")
@@ -1011,7 +1243,7 @@ def test_04_l2_b02_catchup_scale_sixty_blocks(chain):
     assert acc_f["o31"] == [2, 5] and acc_f["o32"] == [11]
     assert acc_f["always"] == 6
     assert _fold_accumulation(acc_f) == {31: 2, 32: 11}
-    assert len(f.journal()) == 72
+    assert len(f.journal()) == 75
     assert _revision_texts(f) == [R1, R2]
     chain["catchup_f"] = {"ingested": total, "chunk_seconds": times,
                           "total_seconds": total_s, "boot_seconds": boot_f,
