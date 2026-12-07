@@ -533,6 +533,17 @@ def test_laneb_variant_shapes_and_budget():
     assert shape(Y2) == (37, 6, 10, 379)
 
 
+def _body(text):
+    """Strip the 'always (...).' wrapper: S1/A1 are single 'always'
+    formulas, so the bare ternary inside is the body. The conjoined
+    spec wraps each body in parens, so '?:' precedence vs '&&' is
+    explicit; G(P&Q) == GP&GQ, so one 'always ((B_S1) && (B_A1)).'
+    is the conjunction of the two rules."""
+    t = text.strip()
+    assert t.startswith("always (") and t.endswith(")."), t[:40]
+    return t[len("always ("):-2].strip()
+
+
 @requires_native
 def test_laneb_conjoined_s1_a1(tmp_path):
     """S1+A1 as ONE spec (the live shared spec). Noop scenarios must step
@@ -547,8 +558,9 @@ def test_laneb_conjoined_s1_a1(tmp_path):
         "arrival-no-condition": _packet(0, _addr(ALICE), 0),
         "cause-0-noop": _packet(0, _addr(CAROL), 0),
     }
+    conjoined = "always ((" + _body(S1) + ") && (" + _body(A1) + "))."
     got = _run_child(tmp_path, "laneb-conjoined",
-                     S1 + "\n" + A1, scenarios)
+                     conjoined, scenarios)
     assert "error" not in got, got
     steps = {s["name"]: s for s in got["steps"]}
     for nm, exp in expected_noop.items():
