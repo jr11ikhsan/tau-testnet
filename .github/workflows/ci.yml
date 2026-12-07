@@ -113,5 +113,7 @@ jobs:
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
           tests/test_l2_b01_live_composition_native.py
+          tests/test_laneb_b01_restructure_native.py
+          tests/test_laneb_b01_live_install_native.py
           -p no:asyncio -v
           "
