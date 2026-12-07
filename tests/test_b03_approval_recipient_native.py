@@ -239,33 +239,33 @@ class TestB03ApprovalRecipientNative(unittest.TestCase):
         block_res = createblock.create_block_from_mempool()
         self.assertEqual(len(block_res.get("transactions", [])), 1, block_res)
 
-    def _request_id(self, sender, to, amount, seq, expire):
+    def _request_id(self, sender, to, amount, seq, expire, approver=AUTH):
         return ApprovalRequest(
             sender_pubkey=sender, recipient_pubkey=to, amount=amount,
             sequence_number=seq, expire_at_height=expire,
-            approvers={18: AUTH}, custom_inputs={},
+            approvers={18: approver}, custom_inputs={},
         ).request_id_hex
 
-    def _queue_request(self, sender, to, amount, sk, expire):
+    def _queue_request(self, sender, to, amount, sk, expire, approver=AUTH):
         seq = chain_state.get_sequence_number(sender)
         payload = cli_tx.build_approval_request_tx(
             sender_pubkey=sender, sequence_number=seq,
             expiration_time=int(time.time()) + 3600,
             recipient_pubkey=to, amount=amount, expire_at_height=expire,
-            approvers={18: AUTH}, fee_limit="1000")
+            approvers={18: approver}, fee_limit="1000")
         res = sendtx.queue_transaction(
             json.dumps(sign_payload(payload, sk)), propagate=False)
-        return res, seq, self._request_id(sender, to, amount, seq, expire)
+        return res, seq, self._request_id(sender, to, amount, seq, expire, approver)
 
-    def _queue_vote(self, request_id_hex, approve=True):
+    def _queue_vote(self, request_id_hex, approve=True, voter=AUTH, sk=SK_AUTH):
         payload = cli_tx.build_transfer_vote_tx(
-            sender_pubkey=AUTH,
-            sequence_number=chain_state.get_sequence_number(AUTH),
+            sender_pubkey=voter,
+            sequence_number=chain_state.get_sequence_number(voter),
             expiration_time=int(time.time()) + 3600,
             expire_at_height=5000, request_id=request_id_hex,
             approve=approve, fee_limit="0")
         return sendtx.queue_transaction(
-            json.dumps(sign_payload(payload, SK_AUTH)), propagate=False)
+            json.dumps(sign_payload(payload, sk)), propagate=False)
 
     def _mine_one(self):
         block_res = createblock.create_block_from_mempool()
@@ -401,6 +401,66 @@ class TestB03ApprovalRecipientNative(unittest.TestCase):
         self.assertEqual(self._request_status(req_id), STATUS_FAILED)
         self.assertEqual(self._balances().get(RECIPIENT, 0), recip_before)
         self.assertEqual(self._balances().get(SENDER, 0), sender_before_vote)
+
+    # --- (b4) the recipient's own approving vote does not override the rule -
+
+    def test_recipient_approver_vote_does_not_override_recipient_rule(self):
+        """#47, #174 autopsy: the RECIPIENT is the named approver and votes
+        approve for a payment their own allow-list refuses (the sender is
+        not listed). The release gate evaluates the recipient's CLAUSE,
+        not the vote — so the release still FAILS and no funds move. The
+        rule stands above individual consent expressed through a vote."""
+        self._install_clause(STRANGER, _tier_body(RECIPIENT))
+        self._install_clause(RECIPIENT, _allowlist_body(SENDER))
+        self._transfer(SENDER, RECIPIENT, 1, SK_ALICE)
+        recip_before = self._balances().get(RECIPIENT, 0)
+
+        res, _seq, req_id = self._queue_request(
+            STRANGER, RECIPIENT, PARKED_AMOUNT, SK_MALLORY,
+            self._head() + 500, approver=RECIPIENT)
+        self.assertTrue(res["ok"], f"approval request refused: {res}")
+        self._mine_one()
+        self.assertEqual(self._request_status(req_id), STATUS_OPEN)
+
+        sender_before_vote = self._balances().get(STRANGER, 0)
+        res = self._queue_vote(req_id, approve=True, voter=RECIPIENT, sk=SK_BOB)
+        self.assertTrue(res["ok"], f"recipient's approving vote refused: {res}")
+        self._mine_one()
+
+        self.assertEqual(self._request_status(req_id), STATUS_FAILED)
+        self.assertEqual(self._balances().get(RECIPIENT, 0), recip_before)
+        self.assertEqual(self._balances().get(STRANGER, 0), sender_before_vote)
+
+    # --- (b5) no second release after a FAILED request ------------------------
+
+    def test_no_second_release_after_failed_request(self):
+        """#47, #174 autopsy: after the release fails at the recipient gate
+        and the request is terminal FAILED, a second approving vote cannot
+        release it again — the vote is refused at admission or ignored at
+        apply, and in either case no funds move and the request stays
+        FAILED."""
+        self._install_clause(STRANGER, _tier_body(AUTH))
+        self._install_clause(RECIPIENT, _allowlist_body(SENDER))
+        self._transfer(SENDER, RECIPIENT, 1, SK_ALICE)
+        recip_before = self._balances().get(RECIPIENT, 0)
+
+        res, _seq, req_id = self._queue_request(
+            STRANGER, RECIPIENT, PARKED_AMOUNT, SK_MALLORY, self._head() + 500)
+        self.assertTrue(res["ok"], f"approval request refused: {res}")
+        self._mine_one()
+        res = self._queue_vote(req_id, approve=True)
+        self.assertTrue(res["ok"], f"approving vote refused: {res}")
+        self._mine_one()
+        self.assertEqual(self._request_status(req_id), STATUS_FAILED)
+        sender_after_fail = self._balances().get(STRANGER, 0)
+
+        res = self._queue_vote(req_id, approve=True)
+        if res["ok"]:
+            # Admitted but the request is terminal: apply must ignore it.
+            self._mine_one()
+        self.assertEqual(self._request_status(req_id), STATUS_FAILED)
+        self.assertEqual(self._balances().get(RECIPIENT, 0), recip_before)
+        self.assertEqual(self._balances().get(STRANGER, 0), sender_after_fail)
 
     # --- (b3) rule-change approval cannot rewrite the recipient's rule ------
 
