@@ -545,35 +545,42 @@ def _body(text):
 
 
 @requires_native
-def test_laneb_conjoined_s1_a1(tmp_path):
-    """S1+A1 as ONE spec (the live shared spec). Noop scenarios must step
-    to the agreed else-packets; conflict scenarios are RECORDED as
-    measured (step ok vs step error), never assumed coherent."""
-    scenarios = _s_scenarios() + _a_scenarios() + [
-        {"name": "cause-0-noop", "inputs": _rec(
-            {200: 0, 201: CAROL, 202: 0, 231: CAROL, 2: 5000, 5: T25_NOV})},
-    ]
-    expected_noop = {
-        "arrival-cause-is-noop": _packet(0, _addr(CAROL), 0),
-        "arrival-no-condition": _packet(0, _addr(ALICE), 0),
-        "cause-0-noop": _packet(0, _addr(CAROL), 0),
-    }
+def test_laneb_conjoined_s1_a1_single_formula_rejected(tmp_path):
+    """S1+A1 as ONE formula is REJECTED by the engine at creation —
+    measured, not assumed. (Run 2 showed the premise of the earlier
+    conjoined probe was wrong: single-formula conjunction is NOT the
+    live composition model. Live, S1 and A1 install as SEPARATE rule
+    units — see test_laneb_b01_live_install_native.py test_02: always
+    4->5->6 on A and B, arrival 600 whole afterwards.)
+
+    The conjunction is well-formed (63 nodes / depth 8 / 15
+    comparisons / 616 bytes by main's own rule_fragment.py), but the
+    interpreter refuses it: "Specification part reduces to false; Tau
+    specification is unsat". The conflict is real and local: under
+    i200=5, S1-then demands o202=2 while A1-else demands o202=0; under
+    i200=1 and i205>=1, S1-else demands o202=0 while A1-then demands
+    o202=3. The two bodies cannot both fire their then-branches — they
+    disagree on o202 (and o200). So S1 and A1 as written are not
+    jointly satisfiable as ONE formula for every input.
+
+    Live this conflict is latent: arrivals never feed payment-band
+    inputs (i200+), so the co-installed units step fine on the inputs
+    that actually occur. It would bite only if the band is ever fed —
+    the missing-feed problem, already known. The composition evidence
+    is therefore the live install (test_02), not this probe; this test
+    pins the engine's verdict so a future engine change is noticed."""
+    from consensus.rule_fragment import parse_rule_unit
+
+    def _shape(text):
+        s = parse_rule_unit(text)
+        return (s.nodes, s.depth, s.comparisons, s.unit_bytes)
+
     conjoined = "always ((" + _body(S1) + ") && (" + _body(A1) + "))."
+    assert _shape(conjoined) == (63, 8, 15, 616), _shape(conjoined)
+    scenarios = _s_scenarios() + _a_scenarios()
     got = _run_child(tmp_path, "laneb-conjoined",
                      conjoined, scenarios)
-    assert "error" not in got, got
-    steps = {s["name"]: s for s in got["steps"]}
-    for nm, exp in expected_noop.items():
-        assert "error" not in steps[nm], (nm, steps[nm])
-        _check_step(nm + "-conjoined", steps[nm]["outputs"], exp)
-        _log(f"conjoined {nm}: coherent, else-packet as agreed")
-    for nm in ("send-1000", "send-999", "send-4-holds-nothing",
-               "arrival-600", "arrival-5-holds-nothing",
-               "send-cause-is-noop"):
-        st = steps[nm]
-        if "error" in st:
-            _log(f"conjoined {nm}: STEP-ERROR {st['error']}")
-        else:
-            vals = {k: _num(v) for k, v in st["outputs"].items()
-                    if k in ("200", "201", "202") or k in (200, 201, 202)}
-            _log(f"conjoined {nm}: step returned o200/o201/o202={vals}")
+    assert "error" in got, got
+    assert "reduces to false" in got["error"], got
+    _log(f"conjoined single-formula rejected at creation: "
+         f"{got['error'][:200]}")
