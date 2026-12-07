@@ -179,11 +179,131 @@ def cmd_mempool(args: argparse.Namespace) -> int:
     return _simple_query(args, "getmempool")
 
 
+# Heights per `getblocks <limit> <start>` page. The live chain averages under
+# 2 KiB per block, so 100 heights stay far below the 4 MiB read cap. A page
+# that still outgrows the cap is read again with half the heights.
+BLOCK_PAGE_HEIGHTS = 100
+
+
+class _BlockPagingError(Exception):
+    """A page answer that the CLI cannot join. Carries an error envelope."""
+
+
+class _PagingUnsupported(Exception):
+    """The node does not know `getblocks <limit> <start>`."""
+
+
+def _paging_error(message: str, code: str) -> _BlockPagingError:
+    return _BlockPagingError(json.dumps(
+        {"status": "error", "command": "getblocks",
+         "error": {"code": code, "message": message}},
+        separators=(",", ":"),
+    ))
+
+
+def _fetch_block_page(args: argparse.Namespace, start: int, heights: int) -> dict:
+    """The `data` of one `getblocks <heights> <start>` answer."""
+    response = _send(args, f"getblocks {heights} {start}")
+    parsed = parse_json_response(response)
+    if rpc_mod.is_error_response(response):
+        error = (parsed.get("error") if isinstance(parsed, dict) else None) or {}
+        # A node without the start argument rejects the second argument.
+        if error.get("code") == "INVALID_PARAMS" and "[start]" not in str(error.get("message")):
+            raise _PagingUnsupported()
+        raise _BlockPagingError(response)
+    data = parsed.get("data") if isinstance(parsed, dict) else None
+    if not isinstance(data, dict) or "next_start" not in data:
+        raise _PagingUnsupported()
+    return data
+
+
+def _read_block_pages(args: argparse.Namespace, start: int) -> tuple[list, int]:
+    """All rows from block number ``start`` to the tip, and the last ``total``."""
+    blocks: list = []
+    total = 0
+    page = BLOCK_PAGE_HEIGHTS
+    next_start: int | None = start
+    while next_start is not None:
+        try:
+            data = _fetch_block_page(args, next_start, page)
+        except rpc_mod.RpcSizeLimitError:
+            if page == 1:
+                raise
+            page //= 2
+            continue
+        blocks.extend(data.get("blocks") or [])
+        total = int(data.get("total") or 0)
+        following = data["next_start"]
+        if following is not None and int(following) <= next_start:
+            raise _paging_error(
+                f"the node answered next_start={following} for start={next_start}",
+                "BAD_RESPONSE",
+            )
+        next_start = following
+    return blocks, total
+
+
+def _read_block_pages_below(
+    args: argparse.Namespace, first: int, blocks: list, limit: int
+) -> list:
+    """Put the rows below height ``first`` in front, until ``limit`` rows or height 0."""
+    page = BLOCK_PAGE_HEIGHTS
+    in_gap = False
+    while len(blocks) < limit and first > 0:
+        heights = min(page, first)
+        if not in_gap:
+            # Outside a gap, ask for no more heights than the rows still needed.
+            heights = min(heights, limit - len(blocks))
+        try:
+            data = _fetch_block_page(args, first - heights, heights)
+        except rpc_mod.RpcSizeLimitError:
+            if heights == 1:
+                raise
+            page = heights // 2
+            continue
+        rows = data.get("blocks") or []
+        blocks = rows + blocks
+        first -= heights
+        # An empty answer is small, so a gap is crossed in few requests.
+        # Rows end the gap: a large page could then exceed the cap.
+        in_gap = not rows
+        if in_gap:
+            page = heights * 2
+        else:
+            page = min(page, BLOCK_PAGE_HEIGHTS)
+    return blocks
+
+
 def cmd_blocks(args: argparse.Namespace) -> int:
-    cmd = "getblocks"
-    if args.limit is not None:
-        cmd = f"{cmd} {args.limit}"
-    return _simple_query(args, cmd)
+    # A small window fits in one answer and works on every node version.
+    if args.limit is not None and args.limit <= BLOCK_PAGE_HEIGHTS:
+        return _simple_query(args, f"getblocks {args.limit}")
+
+    try:
+        if args.limit is None:
+            blocks, total = _read_block_pages(args, 0)
+        else:
+            # The tip can be an orphan above a gap, so the heights from
+            # `tip - limit + 1` can hold fewer than `limit` rows.
+            first = max(0, _tip_height(args) - args.limit + 1)
+            blocks, total = _read_block_pages(args, first)
+            blocks = _read_block_pages_below(args, first, blocks, args.limit)
+            blocks = blocks[-args.limit:]
+    except _BlockPagingError as exc:
+        return _simple_query_response(args, str(exc))
+    except _PagingUnsupported:
+        # One request: the full list, or exit code 3 over the cap.
+        command = "getblocks" if args.limit is None else f"getblocks {args.limit}"
+        return _simple_query(args, command)
+    response = json.dumps(
+        {
+            "status": "ok",
+            "command": "getblocks",
+            "data": {"blocks": blocks, "total": total, "truncated": len(blocks) < total},
+        },
+        separators=(",", ":"),
+    )
+    return _simple_query_response(args, response)
 
 
 def cmd_accounts(args: argparse.Namespace) -> int:
@@ -425,6 +545,9 @@ def _sign_with_fee(args: argparse.Namespace, payload: dict, sk_int) -> dict:
 
 
 def _no_fee_estimate(exc: RuntimeError) -> int:
+    if isinstance(exc, tx_mod.EstimateRefused):
+        print_error(f"the node refused this transaction: {exc}")
+        return EXIT_APP_ERROR
     print_error(
         f"the node gave no fee estimate ({exc}); give the fee limit with --fee"
     )
@@ -891,6 +1014,15 @@ def _now() -> float:
 # --------------------------------------------------------------------------- #
 
 
+def _has_bootstrap_list(env: dict) -> bool:
+    try:
+        peers = json.loads(env.get("TAU_BOOTSTRAP_PEERS", "[]"))
+    except ValueError:
+        # config reports the bad value when it loads the settings.
+        return False
+    return isinstance(peers, list) and bool(peers)
+
+
 def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dict:
     """Translate `node run` CLI flags into environment variables.
 
@@ -900,7 +1032,9 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
     ``--no-isolated``, ``--listen``) override unconditionally.
 
     ``--test`` implies ``--miner --isolated`` unless the user supplies the
-    explicit ``--no-miner`` / ``--no-isolated`` opposites.
+    explicit ``--no-miner`` / ``--no-isolated`` opposites. A non-empty
+    ``TAU_BOOTSTRAP_PEERS`` list in ``env`` turns off the implied
+    ``--isolated``, except with ``--open-governance``.
     """
     import os as _os
 
@@ -919,17 +1053,24 @@ def apply_node_run_env(args: argparse.Namespace, env: dict | None = None) -> dic
         env.setdefault("TAU_MINING_ENABLED", "true")
 
     isolated_explicit = args.isolated is not None
-    isolated = args.isolated if isolated_explicit else bool(args.test)
+    open_gov_explicit = getattr(args, "open_governance", None) is not None
+    open_gov = getattr(args, "open_governance", None)
+    if isolated_explicit:
+        isolated = args.isolated
+    else:
+        # --open-governance requires an isolated node.
+        isolated = bool(args.test) and (
+            bool(open_gov) or not _has_bootstrap_list(env)
+        )
     if isolated:
         if isolated_explicit:
             env["TAU_BOOTSTRAP_PEERS"] = "[]"
+            env["TAU_NETWORK_ISOLATED"] = "true"
         else:
             env.setdefault("TAU_BOOTSTRAP_PEERS", "[]")
-    # `isolated == False` (explicit --no-isolated or default without --test):
-    # don't touch TAU_BOOTSTRAP_PEERS — let the shell or config default win.
+            env.setdefault("TAU_NETWORK_ISOLATED", "true")
+    # Not isolated: the bootstrap list of the shell or of config applies.
 
-    open_gov_explicit = getattr(args, "open_governance", None) is not None
-    open_gov = getattr(args, "open_governance", None)
     if open_gov_explicit:
         if open_gov and not isolated:
             raise ValueError(
@@ -1175,8 +1316,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mempool.set_defaults(func=cmd_mempool)
 
     # blocks
-    p_blocks = sub.add_parser("blocks", parents=common, help="List recent blocks")
-    p_blocks.add_argument("--limit", type=int, default=None, help="Maximum block count")
+    p_blocks = sub.add_parser(
+        "blocks", parents=common, help="List blocks (the whole chain, read in pages)"
+    )
+    p_blocks.add_argument(
+        "--limit", type=int, default=None, help="Only the N most recent blocks"
+    )
     p_blocks.set_defaults(func=cmd_blocks)
 
     # accounts
@@ -1241,7 +1386,9 @@ def _add_node_subparsers(sub) -> None:
         "--test",
         action="store_true",
         help="Set TAU_ENV=test and TAU_FORCE_TEST=1, and default --miner / "
-        "--isolated to true (override with --no-miner / --no-isolated).",
+        "--isolated to true (override with --no-miner / --no-isolated). "
+        "A non-empty TAU_BOOTSTRAP_PEERS list in the shell turns off the implied "
+        "--isolated, except with --open-governance.",
     )
     p_run.add_argument(
         "--miner",
@@ -1254,9 +1401,12 @@ def _add_node_subparsers(sub) -> None:
         "--isolated",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Toggle TAU_BOOTSTRAP_PEERS=[] (no peer bootstrap). "
-        "--no-isolated lets the node use the configured bootstrap list. "
-        "Default: implied true by --test, otherwise defer to env/config.",
+        help="Toggle TAU_BOOTSTRAP_PEERS=[] and TAU_NETWORK_ISOLATED=true "
+        "(no peer bootstrap, and the peers stored in the database are not dialed). "
+        "--no-isolated lets the node use the configured bootstrap list, "
+        "but a shell value TAU_NETWORK_ISOLATED=true still wins. "
+        "Default: implied true by --test (see --test for a shell bootstrap list), "
+        "otherwise defer to env/config.",
     )
     p_run.add_argument(
         "--open-governance",
@@ -1332,7 +1482,8 @@ def _add_node_subparsers(sub) -> None:
     p_drun.add_argument(
         "--isolated",
         action="store_true",
-        help="Inject -e TAU_BOOTSTRAP_PEERS=[] (do not join the public testnet)",
+        help="Inject -e TAU_BOOTSTRAP_PEERS=[] and -e TAU_NETWORK_ISOLATED=true "
+        "(do not join the public testnet, do not dial stored peers)",
     )
     p_drun.add_argument(
         "--env",
@@ -1750,6 +1901,8 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         f"{indent}  status: {row.get('status', '?')}"
         + (" (ready to release)" if row.get("ready") else ""),
     ]
+    if row.get("failure_reason"):
+        lines.append(f"{indent}  why it failed: {row['failure_reason']}")
     body = row.get("body") or ""
     if row.get("offer_id"):
         lines.append(f"{indent}  offer: {row['offer_id']}")
@@ -1759,10 +1912,24 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
         lines.append(
             f"{indent}  body: {len(body)} chars, hash {row.get('body_hash', '?')}"
         )
+    if row.get("target_level") is not None:
+        judge = row.get("judge_level")
+        verdict = row.get("judge_status")
+        if verdict == "invalid":
+            tail = ", invalid for the account's current rules"
+        elif verdict == "none":
+            tail = ", no judge"
+        elif verdict == "judge" and judge is not None:
+            tail = f", judged by R{judge}"
+        else:
+            tail = ""
+        lines.append(f"{indent}  targets R{row['target_level']}{tail}")
+    escape = row.get("escape_height")
     lines.append(
         f"{indent}  created at height {row.get('created_height', '?')}, "
-        f"time escape at height {row.get('escape_height', '?')}, "
-        f"expires at height {row.get('expire_at_height', '?')}"
+        + (f"time escape at height {escape}, " if escape is not None
+           else "no time escape, ")
+        + f"expires at height {row.get('expire_at_height', '?')}"
     )
     approvers = row.get("approvers") or {}
     if approvers:
@@ -1776,7 +1943,11 @@ def render_rule_change_row(row: dict, indent: str = "") -> list[str]:
             else:
                 lines.append(f"{indent}    i{slot}: {info}")
     else:
-        lines.append(f"{indent}  approvers: none (releases at the time escape)")
+        lines.append(
+            f"{indent}  approvers: none ("
+            + ("releases at the time escape)" if escape is not None
+               else "only the judge's approvals can release it)")
+        )
     return lines
 
 
@@ -1817,7 +1988,9 @@ def cmd_approval_slots(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _simple_query(args, f"getapprovalslots {address}")
+    kind = getattr(args, "kind", None)
+    suffix = f" --kind {int(kind)}" if kind is not None else ""
+    return _simple_query(args, f"getapprovalslots {address}{suffix}")
 
 
 def cmd_approval_preview(args: argparse.Namespace) -> int:
@@ -1919,7 +2092,7 @@ def _add_approval_subparsers(sub) -> None:
 
     # --- approve / decline ---
     p_ok = asub.add_parser("approve", parents=common,
-                           help="Approve a parked transfer")
+                           help="Approve a parked transfer or rule-change request")
     _key_group(p_ok)
     p_ok.add_argument("request_id", help="Request id (64 hex)")
     p_ok.add_argument("--code", help="TOTP code -- goes to the BOT, never on chain")
@@ -1929,7 +2102,7 @@ def _add_approval_subparsers(sub) -> None:
 
     p_no = asub.add_parser(
         "decline", parents=common,
-        help="Decline to sign (does NOT cancel the request)",
+        help="Decline to sign a transfer or rule-change request (does NOT cancel it)",
     )
     _key_group(p_no)
     p_no.add_argument("request_id", help="Request id (64 hex)")
@@ -1954,6 +2127,10 @@ def _add_approval_subparsers(sub) -> None:
         help="Which approver sits in which slot of a policy (advisory)",
     )
     p_slots.add_argument("address", nargs="?", help="Address (default: your key's)")
+    p_slots.add_argument(
+        "--kind", type=int,
+        help="Show the slots of the rule that judges this rule-change kind",
+    )
     _key_group(p_slots, required=False)
     p_slots.set_defaults(func=cmd_approval_slots)
 
@@ -1982,8 +2159,25 @@ def _add_approval_subparsers(sub) -> None:
 
 
 _KIND_BY_NAME = {"set": 1, "revoke": 2, "accept": 3}
-_KIND_GUARD_SET = 4
-_KIND_GUARD_REVOKE = 5
+
+
+def _guard_kind(op: str, args: argparse.Namespace) -> int:
+    import tau_defs
+
+    return tau_defs.authority_kind(op, getattr(args, "level", 1))
+
+
+def _authority_level(text: str) -> int:
+    import tau_defs
+
+    try:
+        level = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid level: {text!r}")
+    if not 1 <= level <= tau_defs.MAX_AUTHORITY_LEVELS:
+        raise argparse.ArgumentTypeError(
+            f"level must be 1 to {tau_defs.MAX_AUTHORITY_LEVELS}")
+    return level
 
 
 def _read_policy_body(args: argparse.Namespace) -> str:
@@ -2017,7 +2211,13 @@ def _fetch_offer_text(args: argparse.Namespace, offer_id: str) -> str:
 
 def _print_rule_change_preview(data: dict) -> None:
     print(f"kind: {data.get('kind_name', '?')}")
-    print(f"guard on this account: {'yes' if data.get('has_guard') else 'no'}")
+    judge = data.get("judge_level")
+    if data.get("judge_status") == "invalid":
+        print("judged by: invalid change for this account's rules")
+    elif judge is not None:
+        print(f"judged by: R{judge}")
+    else:
+        print("judged by: no judge, executes immediately")
     screen = data.get("screen") or {}
     if screen and not screen.get("ok", True):
         print(f"screen: REFUSED -- {screen.get('error')}")
@@ -2037,10 +2237,17 @@ def _print_rule_change_preview(data: dict) -> None:
         if extra > 0:
             print(f"  ({extra} other approving combination(s) also work)")
     else:
-        print("result: no declared approvers would let the guard allow this")
+        print("result: no declared approvers would let the judging rule allow this")
     delay = data.get("escape_delay_blocks")
-    if delay is not None:
+    if data.get("escape_eligible") and delay is not None:
         print(f"time escape: releases {delay} blocks after the request is mined")
+    new_slots = data.get("new_body_slots")
+    if new_slots is not None:
+        print("slots the new body reads (what future changes at that level will need):")
+        for slot, key in new_slots.items():
+            print(f"  i{slot}: {key}")
+        if not new_slots:
+            print("  none readable")
 
 
 def _preview_rule_change(args, sender, kind, rule_text, offer_id, approvers) -> int:
@@ -2099,7 +2306,7 @@ def _submit_rule_change(
                 f"the expiry is {window} blocks ahead; the most a request may "
                 f"ask for is {MAX_APPROVAL_WINDOW_BLOCKS}"
             )
-        if window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
+        if tau_defs.escape_eligible(kind) and window <= tau_defs.RULE_CHANGE_DELAY_BLOCKS:
             print(
                 f"warning: this request expires {window} blocks from the next "
                 f"block, before the {tau_defs.RULE_CHANGE_DELAY_BLOCKS}-block "
@@ -2135,11 +2342,11 @@ def cmd_policy_guard_set(args: argparse.Namespace) -> int:
     except _PayloadError as exc:
         print_error(str(exc))
         return EXIT_LOCAL
-    return _submit_rule_change(args, _KIND_GUARD_SET, body, "")
+    return _submit_rule_change(args, _guard_kind("set", args), body, "")
 
 
 def cmd_policy_guard_revoke(args: argparse.Namespace) -> int:
-    return _submit_rule_change(args, _KIND_GUARD_REVOKE, "", "")
+    return _submit_rule_change(args, _guard_kind("revoke", args), "", "")
 
 
 def cmd_policy_guard_show(args: argparse.Namespace) -> int:
@@ -2156,13 +2363,14 @@ def cmd_policy_guard_show(args: argparse.Namespace) -> int:
             print(raw)
         return EXIT_APP_ERROR
     data = (parse_json_response(raw) or {}).get("data") or {}
-    guard = data.get("rule_change_guard")
+    rules = data.get("authority_rules") or []
     if args.json:
-        print_result({"address": address, "rule_change_guard": guard}, json_mode=True)
-    elif guard:
-        print(f"guard for {address}:\n{guard}")
+        print_result({"address": address, "authority_rules": rules}, json_mode=True)
+    elif rules:
+        for rule in rules:
+            print(f"R{rule['level']} for {address}:\n{rule['body']}")
     else:
-        print(f"no rule-change guard on {address}")
+        print(f"no authority rules on {address}")
     return EXIT_OK
 
 
@@ -2258,16 +2466,25 @@ def _add_policy_subparsers(sub) -> None:
                               help="Set, revoke or show the rule-change guard")
     gsub = p_guard.add_subparsers(dest="guard_command", required=True)
 
+    def _level_flag(parser):
+        parser.add_argument(
+            "--level", type=_authority_level, default=1,
+            help=f"Authority level 1 to {tau_defs.MAX_AUTHORITY_LEVELS} "
+                 "(default: %(default)s)",
+        )
+
     p_gset = gsub.add_parser("set", parents=common,
-                             help="Install a guard clause (rule-change kind 4)")
+                             help="Install an authority rule (kind 4, 6, 8 or 10)")
     _key_group(p_gset)
+    _level_flag(p_gset)
     _body_flags(p_gset, required=True)
     _request_flags(p_gset)
     p_gset.set_defaults(func=cmd_policy_guard_set)
 
     p_grev = gsub.add_parser("revoke", parents=common,
-                             help="Remove the guard (rule-change kind 5)")
+                             help="Remove the top authority rule (kind 5, 7, 9 or 11)")
     _key_group(p_grev)
+    _level_flag(p_grev)
     _request_flags(p_grev)
     p_grev.set_defaults(func=cmd_policy_guard_revoke)
 
