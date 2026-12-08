@@ -1028,6 +1028,9 @@ class TestGetgovernanceScheduledPatch(unittest.TestCase):
             _active_consensus_id=None,
             _consensus_rules_state="",
             _application_rules_state="",
+            committed_view=lambda: types.SimpleNamespace(
+                lifecycle=lm, active_consensus_id=None,
+                consensus_rules="", application_rules=""),
         )
         container = types.SimpleNamespace(
             chain_state=stub_chain_state, db=_DB())

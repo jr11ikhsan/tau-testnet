@@ -134,6 +134,8 @@ jobs:
           tests/test_recipient_controls_native_expand.py
           tests/test_recipient_controls_twonode_native.py
           tests/test_b03_approval_recipient_native.py
+          tests/test_recipient_parts34_native.py
+          tests/test_b03_paket_native.py
           -p no:asyncio -v
           "
 

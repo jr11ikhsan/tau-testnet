@@ -125,17 +125,22 @@ class TestAllowanceNative(_Parts34Harness, unittest.TestCase):
 @pytest.mark.skipif(not _NATIVE_TAU, reason="native tau module not available")
 class TestRefundNative(_Parts34Harness, unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self._install_clause(RECIPIENT, REFUND_BODY)
+        # Warm BEFORE installing: this clause refuses a plain final
+        # payment (no refund term feeds the encoded fact 0 = never),
+        # so the warm transfer cannot land under it.
+        _RecipientNativeHarness.setUp(self)
         self._warm()
+        self._install_clause(RECIPIENT, REFUND_BODY)
 
     def test_refund_delay_parks(self):
         # Refundable after 7_200 s: past the clause's one-hour bound.
         res, _ = self._park_terms(refund_delay=7201)
         assert res["ok"] is False, res
         assert "RECIPIENT_REFUND_DELAY" in json.dumps(res), res
-        # Never refundable: this clause requires refundability.
-        res, _ = self._park_terms(refund_delay=0)
+        # Never refundable (no refund term; refund_delay=0 would feed
+        # the encoded fact 1 = refundable at once): this clause
+        # requires refundability.
+        res, _ = self._park_terms()
         assert res["ok"] is False, res
         # Refundable after 1_800 s: admitted and parked.
         before = self._escrow_total()
