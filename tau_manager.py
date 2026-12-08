@@ -456,14 +456,19 @@ def _union_runtime_shrunk_streams(streams) -> None:
 def _handle_width_overflow(exc: "tau_shrink.ShrinkWidthOverflow"):
     """A newly-interned address overflowed the current process shrink width. The
     width cannot grow in-process (the native engine's per-stream bv typing is
-    sticky), so re-exec the process: a fresh process re-reads the now-larger intern
-    table and picks the wider width. The overflowing id is already persisted, and
-    the in-flight tx/block was NOT committed, so nothing is lost; it is re-processed
+    sticky), so re-exec the process: a fresh process picks the wider of the width
+    for the intern table and the width that holds the overflowing id. The
+    in-flight tx/block was NOT committed, so nothing is lost; it is re-processed
     after restart. Tests set TAU_NO_WIDTH_REEXEC=1 (or run in tau_test_mode) to
     observe the exception instead of replacing the process."""
     import sys
-    if tau_test_mode or os.environ.get("TAU_NO_WIDTH_REEXEC") == "1":
+    if _width_reexec_disabled():
         raise exc
+    required = getattr(exc, "required_id", None)
+    if required is not None:
+        width = max(tau_shrink.width_for_count(required),
+                    tau_shrink.min_width_from_env())
+        os.environ[tau_shrink.MIN_WIDTH_ENV] = str(width)
     logger.warning(
         "tau_shrink: %s -- re-exec to grow the shrink bv width (sticky per-stream "
         "typing cannot widen in-process).", exc
@@ -480,11 +485,115 @@ def reexec_on_width_overflow():
         _handle_width_overflow(exc)
 
 
+def _width_reexec_disabled() -> bool:
+    return tau_test_mode or os.environ.get("TAU_NO_WIDTH_REEXEC") == "1"
+
+
+#: Seconds a deferred width re-exec waits for the transport that owes an answer.
+WIDTH_REEXEC_GRACE = 2.0
+_deferred_width_overflow = None
+_deferred_width_timer = None
+_deferred_width_owners = 0
+_deferred_width_lock = threading.Lock()
+_width_reexec_claim = threading.local()
+
+
+def defer_width_reexec(exc: "tau_shrink.ShrinkWidthOverflow") -> None:
+    """Re-exec for a width step after each client that hit it has its answer.
+
+    The request in this thread owns a claim. Its transport gives the claim back
+    after the send, and the last owner runs the re-exec. The timer runs it when
+    an owner never gives its claim back.
+    """
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    if _width_reexec_disabled():
+        logger.warning("tau_shrink: %s -- the width re-exec is disabled.", exc)
+        return
+    with _deferred_width_lock:
+        joined = not getattr(_width_reexec_claim, "owed", False)
+        if joined:
+            _width_reexec_claim.owed = True
+            _deferred_width_owners += 1
+        if _deferred_width_overflow is None:
+            _deferred_width_overflow = exc
+        elif not joined:
+            return
+        # A new owner gets the full grace for its own answer.
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+        timer = threading.Timer(WIDTH_REEXEC_GRACE, lambda: _run_deferred(timer))
+        timer.daemon = True
+        _deferred_width_timer = timer
+        timer.start()
+
+
+def clear_width_reexec_claim() -> None:
+    _width_reexec_claim.owed = False
+
+
+def take_width_reexec_claim() -> bool:
+    """Whether a request in this thread deferred a re-exec. Clears the claim."""
+    owed = getattr(_width_reexec_claim, "owed", False)
+    _width_reexec_claim.owed = False
+    return owed
+
+
+def give_back_width_reexec_claim() -> None:
+    """A transport sent the answer of its owning request, or failed to send it."""
+    global _deferred_width_owners
+    with _deferred_width_lock:
+        _deferred_width_owners = max(0, _deferred_width_owners - 1)
+        last = _deferred_width_owners == 0
+    if last:
+        run_deferred_width_reexec()
+
+
+def run_deferred_width_reexec() -> None:
+    _run_deferred(None)
+
+
+def _run_deferred(expected_timer) -> None:
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    with _deferred_width_lock:
+        # A timer that a new owner replaced can still fire. It must not re-exec.
+        if expected_timer is not None and expected_timer is not _deferred_width_timer:
+            return
+        exc, _deferred_width_overflow = _deferred_width_overflow, None
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+            _deferred_width_timer = None
+        _deferred_width_owners = 0
+    if exc is not None:
+        _handle_width_overflow(exc)
+
+
+def reset_deferred_width_reexec() -> None:
+    """Tests: forget a deferred re-exec and stop its timer, without the re-exec."""
+    global _deferred_width_overflow, _deferred_width_timer, _deferred_width_owners
+    with _deferred_width_lock:
+        if _deferred_width_timer is not None:
+            _deferred_width_timer.cancel()
+            _deferred_width_timer = None
+        _deferred_width_overflow = None
+        _deferred_width_owners = 0
+    clear_width_reexec_claim()
+
+
+def _set_unless_stopped(event: threading.Event) -> None:
+    # request_shutdown() sets the flag before it clears the event, so one of the two clears it.
+    event.set()
+    if server_should_stop.is_set():
+        event.clear()
+
+
 def start_and_manage_tau_process():
     global tau_ready, tau_process_ready, server_should_stop, tau_process_lock, tau_test_mode, restart_in_progress
     global tau_direct_interface, last_known_tau_spec
 
-    server_should_stop.clear()
+    if server_should_stop.is_set():
+        logger.info("Server shutdown requested before the Tau manager started.")
+        return
+
     tau_ready.clear()
     tau_process_ready.clear()
     restart_in_progress.clear()
@@ -494,8 +603,8 @@ def start_and_manage_tau_process():
     if is_force_test_enabled():
         logger.warning("TAU_FORCE_TEST enabled. Running in TEST MODE without Tau Engine.")
         tau_test_mode = True
-        tau_process_ready.set()
-        tau_ready.set()
+        _set_unless_stopped(tau_process_ready)
+        _set_unless_stopped(tau_ready)
         while not server_should_stop.is_set():
             time.sleep(0.05)
         logger.info("Server shutdown requested, Tau manager exiting.")
@@ -504,11 +613,16 @@ def start_and_manage_tau_process():
     logger.info("Direct Bindings Mode Enabled. Initializing Tau Native Interface...")
     try:
         tau_direct_interface = tau_native.TauInterface(config.TAU_PROGRAM_FILE)
+        # request_shutdown() sets the flag before it drops the interface, so one of the two drops it.
+        if server_should_stop.is_set():
+            tau_direct_interface = None
+            logger.info("Server shutdown requested, Tau manager exiting (during init).")
+            return
         logger.info("Tau Native Interface initialized successfully.")
         # Pick the smallest shrink width for this process from the current intern
         # table. Sticky per-stream typing means it is fixed until the next re-exec.
         tau_shrink.set_shrink_width_from_db()
-        tau_process_ready.set()
+        _set_unless_stopped(tau_process_ready)
 
         if _state_restore_callback:
             try:
@@ -525,7 +639,7 @@ def start_and_manage_tau_process():
                     time.sleep(0.05)
                 return
 
-        tau_ready.set()
+        _set_unless_stopped(tau_ready)
         
         while not server_should_stop.is_set():
             time.sleep(1)
@@ -541,6 +655,19 @@ def start_and_manage_tau_process():
             time.sleep(0.05)
         logger.info("Server shutdown requested, Tau manager exiting (native init failed).")
         return
+
+
+def start_manager_thread() -> threading.Thread:
+    """Start the manager thread. Clear the stop flag here, before the start,
+    so that a request_shutdown() right after this call is not lost."""
+    server_should_stop.clear()
+    thread = threading.Thread(
+        target=start_and_manage_tau_process,
+        name="tau-manager (start_and_manage_tau_process)",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def communicate_with_tau(
@@ -991,10 +1118,17 @@ def kill_tau_process():
         recovered_interface = tau_native.TauInterface(config.TAU_PROGRAM_FILE)
         with tau_process_lock:
             tau_direct_interface = recovered_interface
-        tau_process_ready.set()
+        # request_shutdown() sets the flag before it drops the interface, so one of the two drops it.
+        if server_should_stop.is_set():
+            with tau_process_lock:
+                tau_direct_interface = None
+            restart_in_progress.clear()
+            logger.info("Shutdown requested, Tau interface rebuild dropped.")
+            return
+        _set_unless_stopped(tau_process_ready)
         if _state_restore_callback:
             _state_restore_callback()
-        tau_ready.set()
+        _set_unless_stopped(tau_ready)
         restart_in_progress.clear()
     except Exception as e:
         logger.error("Failed to recover direct Tau interface: %s", e)
@@ -1043,5 +1177,6 @@ __all__ = [
     "set_state_restore_callback",
     "is_force_test_enabled",
     "start_and_manage_tau_process",
+    "start_manager_thread",
     "reset_tau_state",
 ]
