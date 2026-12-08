@@ -1176,7 +1176,13 @@ IMPLICATION_BODY = (
 TERNARY_TWIN_BODY = (
     "(i4[t]:bv[384] = { #x" + RECIPIENT + " }:bv[384]) "
     "? (o5[t]:bv[24] = { #x000001 }:bv[24]) "
-    ": (o5[t]:bv[24] = { #x000001 }:bv[24])"
+    # The false branch must stay input-dependent: identical branches
+    # shrink to a constant reading no input, which the evaluator
+    # refuses as unevaluable. A generous amount cap keeps every
+    # unmentioned recipient admitted at these amounts.
+    ": ((i1[t]:bv[64] <= { #x00000000000f4240 }:bv[64]) "
+    "? (o5[t]:bv[24] = { #x000001 }:bv[24]) "
+    ": (o5[t]:bv[24] = { #x000000 }:bv[24]))"
 )
 
 
@@ -1189,7 +1195,7 @@ class TestImplicationTrapNative(_RecipientNativeHarness, unittest.TestCase):
     def test_implication_form_blocks_the_unmentioned_recipient(self):
         self._install_clause(SENDER, IMPLICATION_BODY)
         self._warm()  # SENDER -> RECIPIENT: guard true, o5 = 1
-        res = self._queue_transfer(SENDER, STRANGER, 100, SK_MALLORY)
+        res = self._queue_transfer(SENDER, STRANGER, 100, SK_ALICE)
         self.assertFalse(
             res["ok"],
             f"implication form admitted the unmentioned recipient: {res}")
@@ -1200,7 +1206,7 @@ class TestImplicationTrapNative(_RecipientNativeHarness, unittest.TestCase):
         self._install_clause(SENDER, TERNARY_TWIN_BODY)
         self._warm()  # SENDER -> RECIPIENT: guard true, o5 = 1
         bal_before = chain_state._balances.get(STRANGER, 0)
-        self._transfer(SENDER, STRANGER, 100, SK_MALLORY)
+        self._transfer(SENDER, STRANGER, 100, SK_ALICE)
         self.assertEqual(
             chain_state._balances.get(STRANGER, 0) - bal_before, 100)
 
