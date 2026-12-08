@@ -22,27 +22,28 @@ def execute(raw_command: str, container):
     db = container.db
 
     with chain_state._balance_lock, chain_state._sequence_lock, chain_state._rules_lock:
+        committed = chain_state.committed_view()
+        lm = committed.lifecycle
         head = db.get_canonical_head_block() or {}
         header = head.get("header") or {}
         head_hash = head.get("block_hash", "")
         head_number = int(header.get("block_number", 0))
 
-        active_validators = sorted(_normalize_hexish(v) for v in chain_state._lifecycle_manager.active_validators)
+        active_validators = sorted(_normalize_hexish(v) for v in lm.active_validators)
         validator_count = len(active_validators)
         next_block_height = head_number + 1
         min_activation_height = next_block_height + validator_count
 
         pending_updates = []
         scheduled_updates = []
-        deferred_prechecks = []
-        archival_updates = sorted(_normalize_hexish(uid) for uid in chain_state._lifecycle_manager.archival_updates)
+        archival_updates = sorted(_normalize_hexish(uid) for uid in lm.archival_updates)
         votes = []
         lifecycle = {}
 
-        for uid, update in chain_state._lifecycle_manager.update_payloads.items():
+        for uid, update in lm.update_payloads.items():
             uid_hex = _normalize_hexish(uid)
             lifecycle[uid_hex] = "unknown"
-            if uid in chain_state._lifecycle_manager.pending_updates:
+            if uid in lm.pending_updates:
                 lifecycle[uid_hex] = "pending"
                 pending_updates.append(
                     {
@@ -80,7 +81,9 @@ def execute(raw_command: str, container):
             pass
 
 
-        for activation_height, uid in chain_state._lifecycle_manager.scheduled_updates:
+        scheduled_prechecks = []
+        precheck_validators = set(lm.active_validators)
+        for activation_height, uid in lm.scheduled_updates:
             uid_hex = _normalize_hexish(uid)
             lifecycle[uid_hex] = "approved-and-scheduled"
             entry = {
@@ -92,7 +95,7 @@ def execute(raw_command: str, container):
             # surface it here too. Without this, clients can show the rule text of
             # PENDING proposals but not of approved/scheduled ones, even though the
             # node already holds it. Mirrors the pending serialization above.
-            payload_obj = chain_state._lifecycle_manager.update_payloads.get(uid)
+            payload_obj = lm.update_payloads.get(uid)
             if payload_obj is not None:
                 entry["rule_revisions"] = list(payload_obj.rule_revisions)
                 entry["activate_at_height"] = int(payload_obj.activate_at_height)
@@ -110,10 +113,10 @@ def execute(raw_command: str, container):
             # chain_state getters it reads take _rules_lock — which this block
             # already holds, and the lock is not re-entrant. Running it here
             # deadlocked the read (and, with it, the balance/sequence locks).
-            deferred_prechecks.append((entry, payload_obj))
+            scheduled_prechecks.append((entry, payload_obj))
             scheduled_updates.append(entry)
 
-        for uid, voter_set in chain_state._lifecycle_manager.votes.items():
+        for uid, voter_set in lm.votes.items():
             uid_hex = _normalize_hexish(uid)
             for voter in voter_set:
                 votes.append(
@@ -123,7 +126,7 @@ def execute(raw_command: str, container):
                     }
                 )
 
-        active_consensus_id = chain_state._active_consensus_id
+        active_consensus_id = committed.active_consensus_id
         for uid_hex in archival_updates:
             if active_consensus_id and uid_hex.startswith(active_consensus_id):
                 lifecycle[uid_hex] = "activated"
@@ -142,7 +145,7 @@ def execute(raw_command: str, container):
         archival_update_details = []
         for uid_hex in archival_updates:
             payload_obj = None
-            for uid, obj in chain_state._lifecycle_manager.update_payloads.items():
+            for uid, obj in lm.update_payloads.items():
                 if _normalize_hexish(uid) == uid_hex:
                     payload_obj = obj
                     break
@@ -163,20 +166,20 @@ def execute(raw_command: str, container):
             "head_number": head_number,
             "next_block_height": next_block_height,
             "active_validator_count": validator_count,
-            "approval_threshold": chain_state._lifecycle_manager.approval_threshold,
+            "approval_threshold": lm.approval_threshold,
             # The resolved policy string, not just the integer it derives: at
             # N=4 validators, 'count:3' and 'supermajority' both yield 3, so the
             # threshold alone cannot tell a client which policy is active, nor
             # confirm that an activated vote_quorum patch took effect (#23).
-            "vote_quorum": chain_state._lifecycle_manager.effective_quorum_policy(),
-            "eligibility_mode": chain_state._lifecycle_manager.effective_eligibility_mode(),
+            "vote_quorum": lm.effective_quorum_policy(),
+            "eligibility_mode": lm.effective_eligibility_mode(),
             # "" means the levy goes to each block's proposer (the default).
-            "fee_beneficiary": chain_state._lifecycle_manager.effective_fee_beneficiary(),
+            "fee_beneficiary": lm.effective_fee_beneficiary(),
             "active_validators": active_validators,
             "min_activation_height_for_next_update": min_activation_height,
             "active_consensus_id": active_consensus_id,
-            "consensus_rules": chain_state._consensus_rules_state,
-            "application_rules": chain_state._application_rules_state,
+            "consensus_rules": committed.consensus_rules,
+            "application_rules": committed.application_rules,
             "pending_updates": pending_updates,
             "scheduled_updates": scheduled_updates,
             "archival_updates": archival_updates,
@@ -232,12 +235,11 @@ def execute(raw_command: str, container):
             },
         }
 
-    # The deferred prechecks run only now, with the state locks released:
-    # the entries they fill are the same dicts `payload` already references,
-    # so the verdicts land in the response below. The validator set is the
-    # snapshot taken under the lock — the same set the entries describe.
-    for entry, payload_obj in deferred_prechecks:
-        precheck = precheck_scheduled_update(payload_obj, active_validators)
+    # Advisory only: consensus never reads the verdict. It runs after the
+    # release because the precheck reads the tip rules through chain_state,
+    # and the state locks are not reentrant.
+    for entry, payload_obj in scheduled_prechecks:
+        precheck = precheck_scheduled_update(payload_obj, precheck_validators)
         entry["precheck"] = precheck["status"]
         if precheck["error"]:
             entry["precheck_error"] = precheck["error"]
