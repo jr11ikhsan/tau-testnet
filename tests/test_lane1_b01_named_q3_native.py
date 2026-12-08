@@ -56,6 +56,7 @@ from test_l2_b01_live_composition_native import (  # noqa: E402
     _relay,
     _send,
     _send_rule,
+    _send_transfer,
 )
 from test_lane1_live_band_native import (  # noqa: E402
     NEITHER,
@@ -265,11 +266,16 @@ def test_02_five_named_tests_as_is(chain_sel, tmp_path):
 
     # Case 4: monthly 31st -> last day of shorter month. Y3 has no
     # calendar: identical claim on Jan 31 / Feb 28 / Mar 31 inputs.
-    _feed_ok(a, b, "NAMED4-MONTH-JAN31", _month_vec(_epoch(2027, 1, 31)))
+    # i2/i5 are reserved streams: the band cannot even present them.
+    status, detail, _, _ = _feed_and_record(
+        a, b, "NAMED4-MONTH-JAN31", _month_vec(_epoch(2027, 1, 31)))
     months = [out[k].get("200") for k in
               ("MONTH_JAN31", "MONTH_FEB28", "MONTH_MAR31")]
     _log(f"LANE1SEL-NAMED4 verdict=FAIL measured_o200_by_date={months} "
-         f"note=no calendar/clamp unit installed; W floor 214 > 32")
+         f"live_feed_status={status} detail={detail} "
+         f"note=no calendar/clamp unit installed; W floor 214 > 32; "
+         f"i2/i5 reserved, not band-feedable")
+    assert status == "sendtx-error"
     assert months == ["500", "500", "500"]
 
     # Case 5: 5,000 grant, 500/week, refund remainder. No cap, spent
@@ -316,18 +322,26 @@ def test_03_arrival_vs_76_retractable(chain_sel):
          f"alice_delta={parked_alice} carol_delta="
          f"{a.balance('carol') - carol0}")
     assert parked_alice == 0, "held arrival credited recipient early"
-    # Advance to release with ordinary arrivals; sweep pays recipient.
+    # Advance to release with ordinary arrivals; the release sweep
+    # credits the held 101 in the same block as an advance arrival.
+    advances = 0
     while a.height() < release:
-        _arrival_whole(a, b, 1)
+        res = _send_transfer(a, "carol", "alice", 1)
+        assert res.get("status") == "ok", f"advance arrival: {res}"
+        mined, status = _mine_if_pending(a)
+        assert mined is not None, f"advance admitted, no block: {status}"
+        _relay(a, b)
+        advances += 1
     mined, status = _mine_if_pending(a)
     if mined is not None:
         _relay(a, b)
     final_alice = a.balance("alice") - alice0
     _log(f"LANE1SEL-ARRIVAL76 released height={a.height()} "
-         f"alice_delta_total={final_alice} "
-         f"note=101 held + 1-per-advance-block arrivals; "
+         f"advances={advances} alice_delta_total={final_alice} "
+         f"expected={101 + advances} "
+         f"note=101 held released whole + advance arrivals; "
          f"approval arrivals not measured")
-    assert final_alice >= 101
+    assert final_alice == 101 + advances
     assert a.head()["block_hash"] == b.head()["block_hash"]
 
 
