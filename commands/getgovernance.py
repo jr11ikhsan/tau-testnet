@@ -195,12 +195,12 @@ def execute(raw_command: str, container):
             # clause-domain and width screens for live rules, and widening
             # it would silently change what pre-existing rules may declare.
             "recipient_policy_active": bool(
-                getattr(chain_state._lifecycle_manager, "recipient_policy_active", False)
+                getattr(lm, "recipient_policy_active", False)
             ),
             "capabilities": {
                 "recipient_controls": {
                     "active": bool(
-                        getattr(chain_state._lifecycle_manager, "recipient_policy_active", False)
+                        getattr(lm, "recipient_policy_active", False)
                     ),
                     "hold_stream": tau_defs.HOLD_STREAM_INDEX,
                     "context_stream": tau_defs.CONTEXT_STREAM_INDEX,

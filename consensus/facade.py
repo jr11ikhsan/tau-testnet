@@ -203,6 +203,7 @@ class TipAdmissionView:
         lm = chain_state.get_committed_lifecycle_manager()
         return lm is not None and getattr(lm, "recipient_policy_active", False) is True
 
+    @property
     def shared_rule_budget(self) -> Optional[tuple]:
         """(limits, accepted rule count, node total) at the canonical tip, or None before boot."""
         lm = chain_state.get_committed_lifecycle_manager()

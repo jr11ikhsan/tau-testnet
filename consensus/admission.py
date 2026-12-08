@@ -366,8 +366,11 @@ def screen_user_rule_text(
             return UserRuleRejection(
                 f"user_tx rule text writes shared policy stream '{policy_out[0]}' "
                 f"but {problem}: a fee rule applies to every account unless it is "
-                f"fenced to its author. Write it as "
-                f"always ( (i12[t]:bv[384] = {{ #x<your pubkey> }}:bv[384]) -> ( ... ) ). "
+                f"fenced to its author. Write it as a ternary assigning "
+                f"the stream on both branches, e.g. "
+                f"always ((i12[t]:bv[384] = {{ #x<your pubkey> }}:bv[384]) ? "
+                f"{policy_out[0]}[t]:bv[24] = {{ #x000000 }}:bv[24] : "
+                f"{policy_out[0]}[t]:bv[24] = {{ #x000000 }}:bv[24]). "
                 f"with your own sender pubkey.",
                 "unscoped_user_rule",
                 "UNSCOPED_USER_RULE",
