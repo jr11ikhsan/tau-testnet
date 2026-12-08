@@ -113,5 +113,6 @@ jobs:
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
           tests/test_l2_b02_catchup_native.py
+          tests/test_lane_b02_view_native.py
           -p no:asyncio -v
           "
