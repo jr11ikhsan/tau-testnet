@@ -60,3 +60,12 @@ Y1 = 'always ( (i200[t]:bv[8] = { 4 }:bv[8]) ? ( (o200[t]:bv[24] = { 0 }:bv[24])
 
 # Y2: nodes=37 depth=6 comparisons=10 bytes=379 max_width=384 sha256[:16]=bca5222cb80946a3 budget(0,0)='rule has 37 nodes; the limit is 32 per rule.'
 Y2 = 'always ( (i200[t]:bv[8] = { 4 }:bv[8]) ? ( (o201[t]:bv[384] = i231[t]:bv[384]) ) : ( ((i200[t]:bv[8] = { 2 }:bv[8]) && (i205[t]:bv[8] >= { 1 }:bv[8]) && (i232[t]:bv[384] = i213[t]:bv[384])) ? ( (o200[t]:bv[24] = i2[t]:bv[24]) && (o201[t]:bv[384] = i213[t]:bv[384]) && (o206[t]:bv[8] = { 1 }:bv[8]) ) : ( (o201[t]:bv[384] = i231[t]:bv[384]) && (o207[t]:bv[8] = { 1 }:bv[8]) ) ) ).'
+
+# Y3: nodes=31 depth=6 comparisons=8 bytes=303 max_width=384 sha256[:16]=4779611642aced0a budget(0,0)=None
+# Implication form of Y2 (same restructure as S3/A3): each branch claims
+# outputs only when its guard holds. Delta vs Y2: the else branch claims
+# nothing (absent-or-0) — Y2's else o201=i231 and reject flag o207=1 are
+# gone. Measured 2026-12-08 with the node's own counter; cumulative
+# S3(19)+A3(21)+Y3(31)=71 <= 80, count 3 <= 10, budget error None at
+# every step.
+Y3 = 'always ( (((i200[t]:bv[8] = { 2 }:bv[8]) && (i205[t]:bv[8] >= { 1 }:bv[8]) && (i232[t]:bv[384] = i213[t]:bv[384])) -> ( (o200[t]:bv[24] = i2[t]:bv[24]) && (o201[t]:bv[384] = i213[t]:bv[384]) && (o206[t]:bv[8] = { 1 }:bv[8]) )) && ((i200[t]:bv[8] = { 4 }:bv[8]) -> (o201[t]:bv[384] = i231[t]:bv[384])) ).'

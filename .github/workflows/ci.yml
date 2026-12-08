@@ -117,5 +117,6 @@ jobs:
           tests/test_lane1_live_counter_native.py
           tests/test_lane1_sat_probes_native.py
           tests/test_lane1_live_band_native.py
+          tests/test_lane1_live_y3_native.py
           -p no:asyncio -v
           "
