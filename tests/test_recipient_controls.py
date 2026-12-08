@@ -470,7 +470,7 @@ def test_shipped_wallet_templates_screen_clean_with_recipient_streams():
             assert _screen_clause_domains(
                 clause_body_v1(template)) is None, name
     # The recipient-control clause itself, in the same process.
-    assert _screen_clause_domains(CAP_RULE) is None
+    assert _screen_clause_domains(clause_body_v1(CAP_RULE)) is None
 
 
 # --- activation --------------------------------------------------------------
@@ -923,6 +923,9 @@ def park_node(temp_database, monkeypatch):
     mocks = [p.start() for p in patches]
     mocks[0].is_set.return_value = True
     monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
+    # eb292 admission reads the expected sequence from the committed
+    # view, not get_sequence_number: seed it where the view reads.
+    monkeypatch.setitem(chain_state._sequence_numbers, SENDER, 1)
     chain_state._lifecycle_manager.activate_recipient_policy()
     yield sendtx_mod, script
     for p in reversed(patches):
