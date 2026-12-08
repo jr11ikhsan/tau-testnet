@@ -4,6 +4,8 @@ Constants for Tau Interaction using Bitvectors
 This module is simplified to reflect the new boolean validation model.
 """
 
+from typing import Optional
+
 # --- Generic Logical Values ----
 # These are the primary values returned by validation logic.
 TAU_VALUE_ZERO = "0"    # Represents logical false, failure, or zero.
@@ -93,18 +95,9 @@ TAU_OUTPUT_STREAM_RULES = "o0"
 TAU_OUTPUT_STREAM_VALIDATION_RESULT = "o1"
 
 # --- User Policy Stream ---
-# o5 is the shared user-policy output stream.
-# Multiple users can write sender-scoped rules to o5; Tau composes them
-# into a single logical constraint. Each user rule MUST be guarded by
-# that user's sender identity (i12 sender pubkey, or i3 from-address) to
-# avoid affecting other users. This is ENFORCED at mempool admission and at
-# block apply for both o5 and o8: rule text writing either without referencing
-# i12 or i3 is rejected with UNSCOPED_USER_RULE (consensus/admission.py),
-# because a single unscoped `always (o5[t] = 0)` would block every account on
-# the network. The screen is textual — it cannot prove the scope actually
-# gates the assignment. Rules may also read i4 (recipient) and i5
-# (block timestamp) — both real at admission and apply — for recipient
-# whitelists and time-locks.
+# o5 rules are per-account clauses. o8 fee rules share one spec, so each must be fenced to its
+# author with `(i12[t]:bv[384] = { #x<own pubkey> }:bv[384]) -> ( ... )` (UNSCOPED_USER_RULE), or it
+# would charge every account; i4/i5 are real at admission and apply, so they may gate rules.
 #
 # Semantics:
 #   o5 = 0       -> explicit block (user policy rejects transfer)
@@ -136,6 +129,74 @@ RULE_CHANGE_KIND_REVOKE_POLICY = 2
 RULE_CHANGE_KIND_ACCEPT_OFFER = 3
 RULE_CHANGE_KIND_SET_GUARD = 4
 RULE_CHANGE_KIND_REVOKE_GUARD = 5
+
+# Authority chain: R(L) judges changes to R(L-1). R0 is the o5 policy, R1 the
+# guard above; deeper levels sit at consecutive indices below the guard index.
+MAX_AUTHORITY_LEVELS = 4
+
+# Kinds beyond the level-0 trio: set R(L) = 2L+2, revoke R(L) = 2L+3.
+_AUTHORITY_KIND_BASE = 2
+RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
+
+
+def authority_index(level: int) -> int:
+    """Registry stream index of R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
+    if isinstance(level, bool) or not isinstance(level, int) \
+            or not 1 <= level <= MAX_AUTHORITY_LEVELS:
+        raise ValueError(f"authority level must be 1..{MAX_AUTHORITY_LEVELS}")
+    return RULE_CHANGE_GUARD_INDEX - (level - 1)
+
+
+def authority_level(index: int) -> Optional[int]:
+    """The level whose rule lives at registry `index`, or None."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None
+    level = RULE_CHANGE_GUARD_INDEX - index + 1
+    return level if 1 <= level <= MAX_AUTHORITY_LEVELS else None
+
+
+def is_authority_index(index: int) -> bool:
+    return authority_level(index) is not None
+
+
+def is_authority_kind(kind: int) -> bool:
+    return (not isinstance(kind, bool) and isinstance(kind, int)
+            and RULE_CHANGE_KIND_SET_GUARD <= kind <= RULE_CHANGE_KIND_MAX)
+
+
+def is_authority_set_kind(kind: int) -> bool:
+    return is_authority_kind(kind) and kind_target(kind)[1] == "set"
+
+
+def kind_target(kind: int) -> tuple[int, str]:
+    """(target level, op) of a change kind; op is "set", "revoke" or "accept"."""
+    if isinstance(kind, bool) or not isinstance(kind, int) \
+            or not RULE_CHANGE_KIND_SET_POLICY <= kind <= RULE_CHANGE_KIND_MAX:
+        raise ValueError(f"invalid rule-change kind: {kind!r}")
+    if kind == RULE_CHANGE_KIND_SET_POLICY:
+        return 0, "set"
+    if kind == RULE_CHANGE_KIND_REVOKE_POLICY:
+        return 0, "revoke"
+    if kind == RULE_CHANGE_KIND_ACCEPT_OFFER:
+        return 0, "accept"
+    offset = kind - _AUTHORITY_KIND_BASE
+    return offset // 2, "set" if offset % 2 == 0 else "revoke"
+
+
+def authority_kind(op: str, level: int) -> int:
+    """Kind for `op` ("set" or "revoke") on R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
+    authority_index(level)
+    if op == "set":
+        return _AUTHORITY_KIND_BASE + 2 * level
+    if op == "revoke":
+        return _AUTHORITY_KIND_BASE + 2 * level + 1
+    raise ValueError(f"invalid authority op: {op!r}")
+
+
+def escape_eligible(kind: int) -> bool:
+    """Escape follows the target level, never the judge."""
+    return kind_target(kind)[0] <= 1
+
 
 # Blocks after which a parked rule-change request may release without approvals.
 RULE_CHANGE_DELAY_BLOCKS = 1000
@@ -310,6 +371,110 @@ APPROVAL_SLOT_BV_WIDTH = 384
 # and a parked request can outlive the mode it was admitted under.
 REQUEST_CUSTOM_INPUT_MIN = APPROVAL_SLOT_BASE + APPROVAL_SLOT_COUNT
 
+# --- Recipient controls (issues #47 + #76) ----------------------------------
+# Two host-fed streams let an account's registered o5 clause judge INBOUND
+# transfers, not only its own outgoing ones:
+#
+#   i17  the hold length of the transfer being judged, in the park's OWN unit
+#        (seconds for a time park, blocks for a height park); 0 for a plain
+#        transfer.
+#   i16  the judgment context: which direction and which unit i17 carries.
+#        0 = judging an outgoing payment (the sender pass, always),
+#        1 = incoming final payment, 2 = incoming time park,
+#        3 = incoming height park.
+#
+# One hold value in its native unit plus an explicit unit tag, instead of two
+# parallel hold streams: a rule that caps only seconds can never mistake a
+# height park for hold 0, because i16 always says which unit i17 is in. A
+# clause that reads i17 without i16 is refused at deploy for exactly that
+# reason (consensus/admission.py).
+#
+# Stream choice, surveyed against every assignment in the repo: i1–i5 are
+# the transfer fields, i6–i11 the consensus ABI, i12 the sender pubkey,
+# i13–i15 reserved, i18–i25 the approval slots, and i26+ the documented
+# custom-input space for clauses and parked requests
+# (REQUEST_CUSTOM_INPUT_MIN; the stream map in docs/approvals.md). The
+# first implementation put the context tag on i26, and the shipped wallet
+# templates — which type i26 at bv[24] as a sender custom input — stopped
+# passing the clause screens; per-stream typing is process-global and
+# sticky, so the tag moved. i17 has no assignment in any stream map, doc
+# or production code path. i16 is designated above for the cooldown feed
+# (issue #21), but that feed is INACTIVE (COOLDOWN_STREAM_ACTIVE is False
+# and the engine never feeds it) and its width is frozen at the same
+# bv[64] these streams pin, so the width screen cannot collide with a
+# cooldown clause; claiming it follows the same reserve-when-fed
+# precedent as i13 and the slots. The two activations are mutually
+# exclusive on i16: if the cooldown is ever switched on it must take
+# another stream, and each activation audits the live spec first. The
+# exclusion is enforced in code, not only stated here: activation refuses
+# while COOLDOWN_STREAM_ACTIVE is set (consensus/governance.py),
+# reserved_operation_keys below raises if the two are ever live together,
+# and the engine suppresses the cooldown feed at every feed site while
+# recipient controls are active.
+#
+# Both streams are bv[64], host-forced into the transfer input map AFTER the
+# custom-input merge (where the approval slots are overlaid), so a value the
+# sender supplies never reaches the recipient's clause. They are fed only
+# while RECIPIENT_POLICY_ACTIVE (below) and become reserved operations keys
+# at the same moment — reserve a stream exactly when the node feeds it, the
+# i13 / approval-slot precedent. Before activation both stay ordinary
+# custom streams, so rules already deployed against them keep working.
+HOLD_STREAM_INDEX = 17
+CONTEXT_STREAM_INDEX = 16
+RECIPIENT_STREAM_BV_WIDTH = 64
+
+CONTEXT_OUTGOING = 0
+CONTEXT_INCOMING_FINAL = 1
+CONTEXT_INCOMING_TIME_PARK = 2
+CONTEXT_INCOMING_HEIGHT_PARK = 3
+
+# --- Recipient condition facts (issues #47 + #76, parts 3 and 4) ------------
+# Three more host-fed streams let the recipient's clause judge a payment by
+# the conditions attached to it — its spending allowance (part 3) and its
+# refund/expiry terms (part 4) — beside the hold on i17:
+#
+#   i28  the payment's allowance normalised to a 30-day rate:
+#        floor(allowance_amount * SECONDS_PER_30_DAYS / allowance_period).
+#        0 = the payment carries no allowance (no cap).
+#   i29  the payment's refund delay, encoded: 0 = never refundable,
+#        1 = refundable at once, 1 + N = refundable after N seconds.
+#        A payment carrying no refund term also feeds 0: "never" and "no
+#        term" are the same fact to the recipient — money that cannot be
+#        pulled back is the most permissive case to accept — and the
+#        encoding cannot (and does not pretend to) separate them.
+#   i32  the payment's expiry in seconds; 0 = never expires (also what a
+#        payment with no expiry term feeds).
+#
+# The terms ride as signed optional fields on the retractable (park)
+# transaction (consensus/retractable.py: parse_condition_terms); a plain
+# transfer carries none and feeds 0 on all three. The facts are judged
+# once, when the park is created — a release or retract is never
+# re-judged — so the terms need no persistence of their own.
+#
+# PROVISIONAL ALLOCATION: the indices follow the canonical layout
+# marox-cyber proposed on issue #47 (comment 7144520482) — i28 allowance,
+# i29 refund delay, i32 expiry, with i27 left to the two-stream block
+# hold — but Bounty 01 has not frozen the condition-record layout yet.
+# If the maintainers allocate differently, these three constants move
+# and nothing else changes. In this tree today i28/i29/i32 are
+# unassigned: they sit inside the custom-input space (i26+), which is
+# exactly why they join i17/i16 under the reserve-when-fed rule below —
+# reserved for writing, and readable only from a registered o5 clause,
+# exactly while the gate feeds them. The normalisation is the one the
+# layout's author documented (allowance scaled to 30 days by integer
+# floor division); the floor means an allowance below one unit per
+# 30 days normalises to 0 and reads as "no allowance".
+ALLOWANCE_STREAM_INDEX = 28
+REFUND_DELAY_STREAM_INDEX = 29
+EXPIRY_STREAM_INDEX = 32
+SECONDS_PER_30_DAYS = 2_592_000
+
+
+def recipient_fact_indices() -> tuple:
+    """The condition-fact stream indices (parts 3-4), low to high."""
+    return (ALLOWANCE_STREAM_INDEX, REFUND_DELAY_STREAM_INDEX,
+            EXPIRY_STREAM_INDEX)
+
 # Rule-text screening contexts. Slots are readable in exactly one of them.
 RULE_TEXT_CONTEXT_USER = "user_rule"
 RULE_TEXT_CONTEXT_O5_CLAUSE = "o5_clause"
@@ -322,7 +487,8 @@ def approval_slot_indices() -> tuple:
 
 
 def reserved_operation_keys(
-    eligibility_mode: str = "", approval_slots_active: bool = False
+    eligibility_mode: str = "", approval_slots_active: bool = False,
+    recipient_policy_active: bool = False,
 ) -> tuple:
     """Operation keys a user_tx may not target, for the given eligibility mode.
 
@@ -333,7 +499,21 @@ def reserved_operation_keys(
     one-way activation flag, read from the parent snapshot), never from a module
     global: block apply deep-copies the lifecycle manager per candidate, so a
     global would leak across simulation, rollback and reorg.
+
+    `recipient_policy_active` is the same class of flag for the recipient
+    controls (issues #47/#76): i17 (hold) and i16 (context) become reserved
+    exactly when the node starts forcing them into the transfer input map.
     """
+    if COOLDOWN_STREAM_ACTIVE and recipient_policy_active:
+        # i16 is claimed by both feeds: the cooldown value (issue #21) and
+        # the recipient context tag. The two activations are mutually
+        # exclusive — activation refuses the combination in
+        # consensus/governance.py, and this is the backstop for every other
+        # caller, so the index is never silently reserved for both.
+        raise ValueError(
+            "i16 is claimed by both the cooldown feed and the recipient "
+            "context stream; the two activations are mutually exclusive"
+        )
     keys = EXTRA_RESERVED_OPERATION_KEYS
     if eligibility_mode == "tau_validator_set":
         keys = keys + TAU_VALIDATOR_SET_RESERVED_OPERATION_KEYS
@@ -345,6 +525,9 @@ def reserved_operation_keys(
         # Reserved exactly when the node starts feeding them, mirroring the i13
         # and i16 precedents.
         keys = keys + approval_slot_indices()
+    if recipient_policy_active:
+        keys = keys + (HOLD_STREAM_INDEX, CONTEXT_STREAM_INDEX)
+        keys = keys + recipient_fact_indices()
     return keys
 
 
@@ -352,6 +535,7 @@ def rule_text_forbidden_input_streams(
     context: str = RULE_TEXT_CONTEXT_USER,
     eligibility_mode: str = "",
     approval_slots_active: bool = False,
+    recipient_policy_active: bool = False,
 ) -> tuple:
     """Input stream NAMES that rule text of this kind may not reference.
 
@@ -360,12 +544,20 @@ def rule_text_forbidden_input_streams(
     rule text depends on what the rule is. i12 is the standing example — reading
     the sender pubkey is how a policy rule scopes itself, only writing it as an
     operation is forbidden. Approval slots are the second: write-forbidden
-    everywhere, readable only from a registered o5 clause.
+    everywhere, readable only from a registered o5 clause. The recipient-control
+    streams i17/i16 are the third, on the same terms: an o5 clause MUST be able
+    to read them or the recipient gate has no inputs; any other rule text may
+    not, because typing them from an accumulated rule would pin their width
+    outside the gate's control.
     """
     keys = reserved_operation_keys(
-        eligibility_mode, approval_slots_active=approval_slots_active
+        eligibility_mode, approval_slots_active=approval_slots_active,
+        recipient_policy_active=recipient_policy_active,
     )
     readable = {12}
     if context == RULE_TEXT_CONTEXT_O5_CLAUSE:
         readable |= set(approval_slot_indices())
+        if recipient_policy_active:
+            readable |= {HOLD_STREAM_INDEX, CONTEXT_STREAM_INDEX}
+            readable |= set(recipient_fact_indices())
     return tuple(f"i{idx}" for idx in keys if idx not in readable)

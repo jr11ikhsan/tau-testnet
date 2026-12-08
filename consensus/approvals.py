@@ -113,6 +113,17 @@ def approval_slots_active(tip_view) -> bool:
     return getattr(tip_view, "approval_slots_active", False) is True
 
 
+def recipient_policy_active(tip_view) -> bool:
+    """Whether recipient controls (issues #47/#76) are active at the tip.
+
+    Same contract as `approval_slots_active` above, for the same reason: a
+    genuine `True` from consensus state or nothing. Absent or non-bool reads
+    as "not activated", which is the pre-activation behaviour of every
+    existing chain.
+    """
+    return getattr(tip_view, "recipient_policy_active", False) is True
+
+
 # --- Slot width screening ---------------------------------------------------
 #
 # Per-stream bitvector typing is process-global and sticky: one rule typing i18
@@ -163,6 +174,53 @@ def screen_slot_widths(body: str) -> Optional[str]:
                 f"every mention of approval slot i{idx} must be written "
                 f"i{idx}[t]:bv[{width}]; an untyped mention lets the engine "
                 f"infer a conflicting width process-wide"
+            )
+    return None
+
+
+# --- Recipient-control stream width screening (i17, i16, i28, i29, i32) -----
+#
+# Same reject-unless-annotated contract as the approval slots, for the
+# streams the recipient gate feeds. The gate forces all of them at bv[64];
+# one clause typing i17 at another width would pin that width process-wide
+# and make the gate's own feed overflow or fail to build — for everyone,
+# until restart.
+
+_RECIPIENT_STREAMS = frozenset({
+    tau_defs.HOLD_STREAM_INDEX, tau_defs.CONTEXT_STREAM_INDEX,
+    *tau_defs.recipient_fact_indices(),
+})
+
+
+def screen_recipient_stream_widths(body: str) -> Optional[str]:
+    """None when every recipient-control mention is typed bv[64], else
+    the reason.
+
+    Operates on comment-stripped text, like `screen_slot_widths`.
+    """
+    from consensus.rule_offers import strip_clause_comments
+
+    scrubbed = strip_clause_comments(body or "")
+    width = tau_defs.RECIPIENT_STREAM_BV_WIDTH
+
+    for match in _SLOT_TYPED_RE.finditer(scrubbed):
+        idx, w = int(match.group(1)), int(match.group(2))
+        if idx in _RECIPIENT_STREAMS and w != width:
+            return (
+                f"i{idx} is a recipient-control stream and must be typed "
+                f"bv[{width}], found bv[{w}]"
+            )
+
+    for match in _SLOT_OCCURRENCE_RE.finditer(scrubbed):
+        idx = int(match.group(1))
+        if idx not in _RECIPIENT_STREAMS:
+            continue
+        tail = scrubbed[match.end():]
+        if not re.match(r"\s*\[\s*t\s*\]\s*:\s*bv\s*\[\s*%d\s*\]" % width, tail):
+            return (
+                f"every mention of recipient-control stream i{idx} must be "
+                f"written i{idx}[t]:bv[{width}]; an untyped mention lets the "
+                f"engine infer a conflicting width process-wide"
             )
     return None
 
@@ -361,6 +419,44 @@ def audit_stream_collisions(spec_texts) -> List[str]:
     return findings
 
 
+def audit_recipient_stream_collisions(spec_texts) -> List[str]:
+    """Reasons recipient controls cannot safely be activated. Empty means clear.
+
+    Mirrors `audit_stream_collisions` for the approval slots. Before
+    activation, i17 and i16 are both ordinary custom input streams, so an
+    in-force rule may already read either
+    with a meaning of its own — most dangerously as a sender-supplied value.
+    The moment the gate activates, the host FORCES both streams on every
+    transfer step: that rule's meaning changes silently, and a rule typing
+    either at a width other than bv[64] additionally poisons process-global
+    stream typing for the gate's own clauses.
+
+    Refusing activation (flag stays off, chain keeps running) until the owner
+    replaces the rule is strictly better than either outcome. `spec_texts`
+    covers the COMPLETE effective spec, exactly as for the slot audit.
+    """
+    from consensus.rule_offers import strip_clause_comments
+
+    findings: List[str] = []
+    streams = (tau_defs.HOLD_STREAM_INDEX, tau_defs.CONTEXT_STREAM_INDEX) \
+        + tau_defs.recipient_fact_indices()
+
+    for label, text in spec_texts or ():
+        if not isinstance(text, str) or not text.strip():
+            continue
+        scrubbed = strip_clause_comments(text)
+
+        hit = [f"i{idx}" for idx in streams
+               if re.search(r"\bi%d\b" % idx, scrubbed)]
+        if hit:
+            findings.append(
+                f"{label} already references recipient-control stream(s) "
+                f"{', '.join(hit)}; activating would force host values onto "
+                f"them on every transfer step and change the rule's meaning"
+            )
+    return findings
+
+
 # --- Payload parsing --------------------------------------------------------
 
 def _normalize_pubkey(value: Any) -> str:
@@ -520,7 +616,7 @@ def parse_transfer_vote(tx: Dict[str, Any]) -> Optional[TransferVote]:
 
 @dataclass
 class RuleChangeRequest:
-    """A parked change to an account's o5 policy or rule-change guard."""
+    """A parked change to an account's o5 policy or authority rule."""
 
     sender_pubkey: str
     sequence_number: int
@@ -577,14 +673,12 @@ class RuleChangeCancel:
         return self.request_id.hex()
 
 
-_RULE_CHANGE_BODY_KINDS = frozenset({
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY,
-    tau_defs.RULE_CHANGE_KIND_SET_GUARD,
-    tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
-})
 _RULE_CHANGE_KINDS = frozenset(range(
-    tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD + 1
+    tau_defs.RULE_CHANGE_KIND_SET_POLICY, tau_defs.RULE_CHANGE_KIND_MAX + 1
 ))
+_RULE_CHANGE_BODY_KINDS = frozenset(
+    k for k in _RULE_CHANGE_KINDS if tau_defs.kind_target(k)[1] != "revoke"
+)
 
 
 def parse_rule_change_request_checked(
@@ -609,7 +703,7 @@ def parse_rule_change_request_checked(
         if isinstance(val, bool) or not isinstance(val, int):
             return None, "kind, sequence_number and expire_at_height must be integers"
     if kind not in _RULE_CHANGE_KINDS:
-        return None, "kind must be 1..5"
+        return None, f"kind must be 1..{tau_defs.RULE_CHANGE_KIND_MAX}"
 
     rule_text = tx.get("rule_text", "")
     if rule_text is None:
@@ -745,6 +839,8 @@ class RuleChangeRequestEntry:
     # The sender's guard allowed it (or the delay passed): the next release
     # sweep writes it.
     ready: bool = False
+    # Node-local, never hashed: why a failed request failed. Replay re-derives it.
+    failure_reason: str = ""
 
     @property
     def body_hash(self) -> bytes:
@@ -1238,6 +1334,7 @@ class ApprovalRequestLifecycleManager:
         due = sorted(
             rid for rid, e in self.open_rule_changes().items()
             if not e.ready
+            and tau_defs.escape_eligible(e.kind)
             and height >= e.created_height + tau_defs.RULE_CHANGE_DELAY_BLOCKS
         )
         for rid in due:
@@ -1306,16 +1403,20 @@ class ApprovalRequestLifecycleManager:
             return False, "request has expired"
         return True, ""
 
-    def resolve_rule_change(self, request_id: bytes, status: int) -> bool:
+    def resolve_rule_change(
+        self, request_id: bytes, status: int, reason: str = ""
+    ) -> bool:
         """Move an OPEN request to a terminal status. False when it was not open."""
         entry = self.rule_change_requests.get(request_id)
         if entry is None or entry.status != STATUS_OPEN:
             return False
         entry.status = status
+        entry.failure_reason = reason
         return True
 
     def resolve_open_rule_changes_for_sender(
-        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None
+        self, pubkey: str, status: int, *, except_id: Optional[bytes] = None,
+        reason: str = "",
     ) -> List[bytes]:
         """Terminate every open rule-change request of one sender, in id order."""
         target = _normalize_pubkey(pubkey)
@@ -1324,7 +1425,7 @@ class ApprovalRequestLifecycleManager:
             if e.sender_pubkey == target and rid != except_id
         )
         for rid in doomed:
-            self.resolve_rule_change(rid, status)
+            self.resolve_rule_change(rid, status, reason)
         return doomed
 
     # -- persistence helpers ------------------------------------------------
@@ -1399,5 +1500,6 @@ class ApprovalRequestLifecycleManager:
                 "created_height": entry.created_height,
                 "expire_at_height": entry.expire_at_height,
                 "status": entry.status,
+                "failure_reason": entry.failure_reason,
             })
         return rows

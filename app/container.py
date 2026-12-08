@@ -16,6 +16,7 @@ import db
 import tau_manager
 from commands import checktx, createblock, getmempool, gettimestamp, sendtx, getbalance, getsequence, history, getblocks, getallaccounts, gettaustate, getgovernance, getupdateid, getaccountstate, gettxstatus
 from commands import getofferid, getruleoffers, getruleoffer, getruleconflict
+from commands import getrecipientpolicy
 from commands import (
     getapprovalpreview,
     getapprovalrequest,
@@ -90,6 +91,9 @@ class ServiceContainer:
         # in server.py.
         "getapprovalslots": getapprovalslots,
         "getapprovalpreview": getapprovalpreview,
+        # Recipient controls pre-flight: runs one gate evaluation, so it is
+        # advisory and rate-limited like the approval conveniences above.
+        "getrecipientpolicy": getrecipientpolicy,
         }
 
         mempool = override_map.get("mempool") or []
@@ -168,6 +172,11 @@ class ServiceContainer:
             except Exception as exc:
                 self.logger.warning("Skipping invalid DHT bootstrap peer %s: %s", entry, exc)
 
+        isolated = bool(getattr(self.settings.network, "isolated", False))
+        if isolated:
+            bootstrap_peers = []
+            dht_bootstrap_peers = []
+
         identity_key_bytes = None
         if not self.overrides.get("ephemeral_identity"):
             key_path = self.settings.network.identity_key_path or os.path.join(config.DATA_DIR, "identity.key")
@@ -232,7 +241,9 @@ class ServiceContainer:
             listen_addrs=listen_addrs,
             bootstrap_peers=bootstrap_peers,
             announce_addrs=announce_addrs,
+            allow_private_peer_addrs=getattr(self.settings.network, "allow_private_peer_addrs", None),
             peerstore_path=self.settings.network.peerstore_path,
+            isolated=isolated,
             identity_key=identity_key_bytes,
             dht_record_ttl=self.settings.dht.record_ttl,
             dht_validator_namespaces=list(self.settings.dht.validator_namespaces),

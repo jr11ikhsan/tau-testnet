@@ -51,6 +51,7 @@ def mock_config():
     cfg.dht_bootstrap_peers = []
     cfg.peer_advertisement_interval = 0
     cfg.MINER_PUBKEY = ""
+    cfg.isolated = False
     return cfg
 
 
@@ -203,6 +204,29 @@ async def test_tx_valid(service):
     resp = _written_json(stream)
     assert resp == {"ok": True, "result": "queued"}
     assert stream.close.await_count == 1
+
+
+@pytest.mark.trio
+async def test_tx_confirmed_result_keeps_the_peer_keys(service):
+    service._queue_tx = MagicMock(return_value={
+        "ok": True, "tx_hash": "abc", "message": "Transaction confirmed in block 2.",
+        "status": "confirmed", "block_hash": "def", "block_number": 2,
+    })
+    stream = _make_stream(json.dumps({"tx": {"hash": "abc"}}).encode())
+    await service._handle_tx(stream)
+    assert _written_json(stream) == {"ok": True, "result": {
+        "ok": True, "tx_hash": "abc", "message": "Transaction confirmed in block 2.",
+    }}
+
+
+@pytest.mark.trio
+async def test_tx_refusal_keeps_the_peer_keys(service):
+    refusal = {"ok": False, "code": "INVALID_SEQUENCE", "message": "used",
+               "details": {"expected": 1, "received": 0}}
+    service._queue_tx = MagicMock(return_value={**refusal, "internal": True})
+    stream = _make_stream(json.dumps({"tx": {"hash": "abc"}}).encode())
+    await service._handle_tx(stream)
+    assert _written_json(stream) == {"ok": True, "result": refusal}
 
 
 @pytest.mark.trio

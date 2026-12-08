@@ -23,6 +23,7 @@ import api_response
 from commands import createblock, sendtx  # Import command handlers
 from errors import ConfigurationError, TauEngineCrash, TauTestnetError
 import tau_logging
+import tau_manager
 from rate_limit import TokenBucket as _TokenBucket
 
 
@@ -65,6 +66,7 @@ _EXPENSIVE_COMMANDS = frozenset({
     "checktx",
     "getapprovalpreview",
     "getapprovalslots",
+    "getrecipientpolicy",
     "getblocks",
     "getallaccounts",
     "gettaustate",
@@ -82,12 +84,50 @@ _expensive_rpc_sema = threading.BoundedSemaphore(_EXPENSIVE_RPC_CONCURRENCY)
 _TCP_MAX_CONNECTIONS = 64
 _tcp_conn_sema = threading.BoundedSemaphore(_TCP_MAX_CONNECTIONS)
 
+# The 64 slots above were held by whoever opened them, for as long as they
+# liked: one host opening 64 connections, or 64 connections that send half a
+# command and stop (slowloris), left the RPC port unanswered for everyone until
+# the attacker let go. Each host now gets a share, and a slot that is not used
+# is taken back.
+_TCP_MAX_PER_HOST = 16
+# Granularity of the checks below; a recv() returns at least this often.
+_TCP_POLL_SECONDS = 2.0
+# A connection that has sent nothing since its last reply.
+_TCP_IDLE_SECONDS = 60.0
+# A command that has started but is not finished: a real client sends a whole
+# command (MAX_RPC_COMMAND_BYTES at most) in well under this.
+_TCP_PARTIAL_COMMAND_SECONDS = 20.0
+# A reply the client does not read.
+_TCP_SEND_SECONDS = 60.0
+_tcp_per_host: dict = {}
+_tcp_per_host_lock = threading.Lock()
+
+
+def _tcp_host_acquire(host) -> bool:
+    with _tcp_per_host_lock:
+        n = _tcp_per_host.get(host, 0)
+        if n >= _TCP_MAX_PER_HOST:
+            return False
+        _tcp_per_host[host] = n + 1
+        return True
+
+
+def _tcp_host_release(host) -> None:
+    with _tcp_per_host_lock:
+        n = _tcp_per_host.get(host, 0) - 1
+        if n > 0:
+            _tcp_per_host[host] = n
+        else:
+            _tcp_per_host.pop(host, None)
+
 # WebSocket listener is a single Trio thread. Unbounded accept + huge replies
 # are what make a handful of dashboard pollers look like "the node is wedged".
 _WS_MAX_CONNECTIONS = 32
 _WS_IDLE_TIMEOUT = 120.0
 _WS_CONNECT_TIMEOUT = 10.0
 _WS_DISCONNECT_TIMEOUT = 5.0
+# A client that never answers the close frame must not hold the width re-exec.
+_WS_CLOSE_BEFORE_REEXEC = 1.0
 # trio-websocket's default inbound max is 1 MiB; stay under that for replies
 # so a client with the same default does not 1009-close the socket.
 _WS_MAX_RESPONSE_BYTES = 900_000
@@ -243,6 +283,17 @@ def process_command(raw_command: str, container: ServiceContainer, client_label:
             command_name, "Handler returned malformed response.", "INTERNAL_ERROR"
         )
     return True, resp.rstrip("\r\n")
+
+
+def _process_owing_reexec(raw_command: str, container: ServiceContainer, client_label: str,
+                          *, is_local: bool = False) -> tuple[bool, str, bool]:
+    """process_command, and whether its transport owes the width re-exec after the send.
+
+    It runs in the thread of the command, because the claim is local to that thread.
+    """
+    tau_manager.clear_width_reexec_claim()
+    success, response = process_command(raw_command, container, client_label, is_local=is_local)
+    return success, response, tau_manager.take_width_reexec_claim()
 
 
 
@@ -518,8 +569,8 @@ async def websocket_handler(request):
                 continue
 
             # Process in a worker thread to avoid blocking the Trio event loop
-            success, response = await trio.to_thread.run_sync(
-                process_command, message, container, client_label
+            success, response, owes_reexec = await trio.to_thread.run_sync(
+                _process_owing_reexec, message, container, client_label
             )
             if len(response) > _WS_MAX_RESPONSE_BYTES:
                 response = _payload_too_large_response(command_name, len(response))
@@ -527,6 +578,19 @@ async def websocket_handler(request):
                 await ws.send_message(response)
             except trio_websocket.ConnectionClosed:
                 break
+            finally:
+                if owes_reexec:
+                    # A client that sent more messages can get a reset
+                    # at the exec, which drops the answer.
+                    try:
+                        with trio.move_on_after(_WS_CLOSE_BEFORE_REEXEC) as close_scope:
+                            await ws.aclose()
+                        if close_scope.cancelled_caught:
+                            logger.info("WS client %s did not answer the close", client_label)
+                    except Exception as exc:
+                        logger.info("WS close before the width re-exec failed: %s", exc)
+                    finally:
+                        tau_manager.give_back_width_reexec_claim()
     except Exception as e:
         logger.error("WS Handler Error %s: %s", client_label, e)
     except BaseExceptionGroup:
@@ -693,7 +757,7 @@ def handle_client(conn, addr, container: ServiceContainer):
             ) + "\r\n"
             try:
                 conn.sendall(err.encode('utf-8'))
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 return False
             return True
 
@@ -705,12 +769,13 @@ def handle_client(conn, addr, container: ServiceContainer):
             logger.warning("Rate limit exceeded for %s (%s)", client_label, command_name)
             try:
                 conn.sendall((_rate_limited_response() + "\r\n").encode("utf-8"))
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 return False
             return True
 
         # Use shared process_command logic
-        success, result_message = process_command(raw, container, client_label, is_local=is_local)
+        success, result_message, owes_reexec = _process_owing_reexec(
+            raw, container, client_label, is_local=is_local)
 
         # Append newline for TCP clients if missing (process_command returns raw response)
         if not result_message.endswith("\n"):
@@ -718,17 +783,41 @@ def handle_client(conn, addr, container: ServiceContainer):
 
         try:
             conn.sendall(result_message.encode('utf-8'))
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             logger.info("Client %s disconnected during send", client_label)
+            if owes_reexec:
+                tau_manager.give_back_width_reexec_claim()
             return False
+        if owes_reexec:
+            # The FIN follows the answer before the exec closes the
+            # socket, which sends RST when pipelined bytes are unread.
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            tau_manager.give_back_width_reexec_claim()
         return True
 
     try:
         with conn:
             buffer = bytearray()
+            last_activity = time.monotonic()
+            partial_since = None
             while True:
                 try:
+                    conn.settimeout(_TCP_POLL_SECONDS)
                     data = conn.recv(config.BUFFER_SIZE)
+                except socket.timeout:
+                    now = time.monotonic()
+                    if partial_since is not None and now - partial_since > _TCP_PARTIAL_COMMAND_SECONDS:
+                        logger.warning("Client %s left a command unfinished for %.0fs; closing.",
+                                       client_label, now - partial_since)
+                        break
+                    if partial_since is None and now - last_activity > _TCP_IDLE_SECONDS:
+                        logger.info("Client %s idle for %.0fs; closing.", client_label,
+                                    now - last_activity)
+                        break
+                    continue
                 except (ConnectionResetError, ConnectionAbortedError):
                     # Normal client disconnect patterns (e.g. browser probes, clients closing early).
                     logger.info("Client %s reset/aborted connection", client_label)
@@ -747,9 +836,19 @@ def handle_client(conn, addr, container: ServiceContainer):
                     break
 
                 buffer.extend(data)
+                if partial_since is None:
+                    partial_since = time.monotonic()
+                elif (b"\n" not in data
+                      and time.monotonic() - partial_since > _TCP_PARTIAL_COMMAND_SECONDS):
+                    # Bytes keep arriving but the command never ends: a trickle
+                    # must not reset the deadline.
+                    logger.warning("Client %s trickled an unfinished command for %.0fs; closing.",
+                                   client_label, time.monotonic() - partial_since)
+                    break
 
                 # Dispatch every complete newline-delimited command in the buffer.
                 closed = False
+                conn.settimeout(_TCP_SEND_SECONDS)
                 while True:
                     nl = buffer.find(b"\n")
                     if nl == -1:
@@ -759,8 +858,12 @@ def handle_client(conn, addr, container: ServiceContainer):
                     if not _dispatch(line):
                         closed = True
                         break
+                    last_activity = time.monotonic()
+                    partial_since = time.monotonic() if buffer.strip() else None
                 if closed:
                     break
+                if not buffer.strip():
+                    partial_since = None
 
                 # Anti-DoS: a pending (unterminated) command must not grow without
                 # bound. Once the buffered remainder exceeds the cap it cannot be a
@@ -775,7 +878,7 @@ def handle_client(conn, addr, container: ServiceContainer):
                     ) + "\r\n"
                     try:
                         conn.sendall(err.encode('utf-8'))
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                         pass
                     break
     except Exception:
@@ -936,8 +1039,7 @@ def _run_server(container: ServiceContainer):
         tau_module.set_rules_handler(chain_state_module.save_effective_tau_spec)
 
     logger.info("Starting Tau Process Manager Thread...")
-    manager_thread = threading.Thread(target=tau_module.start_and_manage_tau_process, daemon=True)
-    manager_thread.start()
+    manager_thread = tau_module.start_manager_thread()
 
     logger.info("Waiting for Tau to signal readiness...")
     # This waits for 'tau_ready', which is set AFTER the callback completes
@@ -989,7 +1091,17 @@ def _run_server(container: ServiceContainer):
         while not tau_module.server_should_stop.is_set():
             try:
                 conn, addr = server_socket.accept()
+                host = addr[0] if isinstance(addr, tuple) else addr
+                if not _tcp_host_acquire(host):
+                    logger.warning("Rejected TCP from %s: %d connections from this host",
+                                   addr, _TCP_MAX_PER_HOST)
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
                 if not _tcp_conn_sema.acquire(blocking=False):
+                    _tcp_host_release(host)
                     logger.warning("Rejected TCP from %s: at capacity", addr)
                     try:
                         conn.close()
@@ -997,11 +1109,12 @@ def _run_server(container: ServiceContainer):
                         pass
                     continue
 
-                def _run_tcp_client(c=conn, a=addr):
+                def _run_tcp_client(c=conn, a=addr, h=host):
                     try:
                         handle_client(c, a, container)
                     finally:
                         _tcp_conn_sema.release()
+                        _tcp_host_release(h)
 
                 client_thread = threading.Thread(target=_run_tcp_client, daemon=True)
                 client_thread.start()
@@ -1016,6 +1129,9 @@ def _run_server(container: ServiceContainer):
                 logger.exception("Unexpected error accepting connection")
     finally:
         logger.info("Main server loop finished. Cleaning up...")
+        # An exception leaves the loop with the stop flag clear. The manager
+        # thread then does not exit, and the join below waits the full timeout.
+        tau_module.request_shutdown()
         if server_socket:
             try:
                 server_socket.close()
@@ -1046,8 +1162,8 @@ def _run_server(container: ServiceContainer):
         if isinstance(manager_thread, threading.Thread) and manager_thread.is_alive():
             manager_thread.join(timeout=config.SHUTDOWN_TIMEOUT)
             if manager_thread.is_alive():
-                logger.warning("Tau manager thread did not exit cleanly. Forcing termination.")
-                tau_module.kill_tau_process()
+                logger.warning("Tau manager thread did not exit cleanly. Dropping the Tau interface.")
+                tau_module.request_shutdown()
         else:
             logger.info("Tau manager thread already finished or not started.")
 

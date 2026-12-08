@@ -8,6 +8,7 @@ inputs or the chain splits.
 `MagicMock(spec=TipAdmissionView)` returns a truthy Mock for any attribute left
 unset, so every accessor the validators read is set explicitly below.
 """
+import contextlib
 import json
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -117,6 +118,25 @@ def test_a_well_formed_height_park_is_admitted(tip_view):
         "recipient_pubkey": B,
         "release_kind": KIND_HEIGHT,
         "release_at": NEXT_HEIGHT + 30,
+        # B03FIX3: admission reports the judged condition facts; a park
+        # with no terms feeds 0 on every fact stream (no condition).
+        "condition_facts": {"28": 0, "29": 0, "32": 0},
+    }
+
+
+def test_a_park_with_terms_reports_its_condition_facts(tip_view):
+    tx = park(
+        allowance_amount=500,
+        allowance_period_seconds=604800,  # weekly 500 -> 2,142 per 30d
+        refund_delay=7200,
+        expiry_seconds=3600,
+    )
+    result = validate_mempool_admission(tx, tip_view)
+    assert result.is_valid is True, result.error
+    assert result.data["condition_facts"] == {
+        "28": 2142,
+        "29": 7201,
+        "32": 3600,
     }
 
 
@@ -292,25 +312,21 @@ def node(temp_database, monkeypatch):
         patch("tau_manager.tau_ready"),
         patch("tau_manager.communicate_with_tau", return_value="x1001"),
         patch("tau_manager.communicate_with_tau_multi", side_effect=multi),
-        patch("commands.sendtx.chain_state.get_sequence_number", return_value=1),
+        patch("commands.sendtx.chain_state.get_committed_sequence_number", return_value=1),
         patch("commands.sendtx.validate_bls_pubkey", return_value=None),
         patch.dict("os.environ", {"TAU_FORCE_TEST": "0"}),
     ]
-    mocks = [p.start() for p in patches]
-    mocks[0].is_set.return_value = True
-    monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
-    height = patch.object(TipAdmissionView, "next_block_height",
-                          new_callable=PropertyMock, return_value=NEXT_HEIGHT)
-    ts = patch.object(TipAdmissionView, "tip_timestamp",
-                      new_callable=PropertyMock, return_value=TIP_TS)
-    next_ts = patch.object(TipAdmissionView, "next_block_timestamp",
-                           new_callable=PropertyMock, return_value=TIP_TS)
-    height.start()
-    ts.start()
-    next_ts.start()
-    yield sendtx, script
-    for p in reversed(patches + [height, ts, next_ts]):
-        p.stop()
+    with contextlib.ExitStack() as stack:
+        mocks = [stack.enter_context(p) for p in patches]
+        mocks[0].is_set.return_value = True
+        monkeypatch.setitem(chain_state._balances, SENDER, 1_000_000)
+        stack.enter_context(patch.object(TipAdmissionView, "next_block_height",
+                                         new_callable=PropertyMock, return_value=NEXT_HEIGHT))
+        stack.enter_context(patch.object(TipAdmissionView, "tip_timestamp",
+                                         new_callable=PropertyMock, return_value=TIP_TS))
+        stack.enter_context(patch.object(TipAdmissionView, "next_block_timestamp",
+                                         new_callable=PropertyMock, return_value=TIP_TS))
+        yield sendtx, script
 
 
 def _park_payload(**over):
