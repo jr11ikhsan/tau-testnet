@@ -35,8 +35,10 @@ import pytest
 import test_l2_b02_catchup_native as H
 from bls_keys import pubkey_hex, sign_payload
 
-H.NETWORK_ID = "tau-b02-varian"
-H.KEYS = {
+# Re-keying is deferred to a module fixture: mutating the shared
+# harness at import/collection time would break the lane/l2 tests
+# that run earlier in the same CI process.
+_VARIAN_KEYS = {
     "minerA": 0xB02F0,
     "carol": 0xCA7F1,
     "alice": 0xA11F2,
@@ -44,10 +46,22 @@ H.KEYS = {
     "dana": 0xDA9F4,
     "erin": 0xE12F5,
 }
-H.PUB = {name: pubkey_hex(sk) for name, sk in H.KEYS.items()}
-H.SK_MINER_A = H.KEYS["minerA"]
-PUB = H.PUB
-KEYS = H.KEYS
+PUB = {}
+KEYS = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _rekey_harness():
+    global PUB, KEYS
+    saved = (H.NETWORK_ID, H.KEYS, H.PUB, H.SK_MINER_A)
+    H.NETWORK_ID = "tau-b02-varian"
+    H.KEYS = dict(_VARIAN_KEYS)
+    H.PUB = {name: pubkey_hex(sk) for name, sk in H.KEYS.items()}
+    H.SK_MINER_A = H.KEYS["minerA"]
+    PUB = H.PUB
+    KEYS = H.KEYS
+    yield
+    H.NETWORK_ID, H.KEYS, H.PUB, H.SK_MINER_A = saved
 
 V1 = ("always ( (o51[t]:bv[24] = { #x000009 }:bv[24]) && "
       "(o52[t]:bv[24] = { #x000011 }:bv[24]) ).")
