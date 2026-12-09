@@ -112,5 +112,10 @@ jobs:
           tests/test_tau_engine_concurrency.py
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
+          tests/test_l2_b02_catchup_native.py
+          tests/test_lane_b02_view_native.py
+          tests/test_varian_b02_native.py
+          tests/test_rerun_b02_main569_native.py
+          tests/test_histcost_b02_native.py
           -p no:asyncio -v
           "
