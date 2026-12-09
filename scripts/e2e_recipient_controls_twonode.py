@@ -706,7 +706,7 @@ def main(argv) -> int:
         check(f"unlisted payer refused at apply on the {who}",
               verdict["invalid"] == ["e2e-unlisted"]
               and verdict["reasons"] == {
-                  "e2e-unlisted": "recipient_policy_block"},
+                  "e2e-unlisted": "recipient_sender_not_allowed"},
               str(verdict)[:160])
     check("apply verdicts identical on both nodes",
           prop["verdicts"]["unlisted_apply"]

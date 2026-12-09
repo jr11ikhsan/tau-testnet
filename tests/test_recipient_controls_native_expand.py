@@ -422,7 +422,8 @@ class TestPreflightCapBoundariesNative(_RecipientNativeHarness,
         self.assertFalse(ev["admitted"], ev)
         # A list refusal, not a hold refusal (the mock suite's distinction,
         # carried through the same info dict this RPC merges in).
-        self.assertEqual(ev["reason"], "recipient_policy_block", ev)
+        self.assertEqual(ev["reason"], "recipient_sender_not_allowed", ev)
+        self.assertEqual(ev["code"], "RECIPIENT_SENDER_NOT_ALLOWED", ev)
 
 
 def _clause_body_of(composed_text: str) -> str:

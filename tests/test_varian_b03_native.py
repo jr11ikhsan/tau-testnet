@@ -450,8 +450,11 @@ class TestHoldBypassNative(_VarianHarness, unittest.TestCase):
 
 @pytest.mark.skipif(not _NATIVE_TAU, reason="native tau module not available")
 class TestAllowlistSurfaceNative(_VarianHarness, unittest.TestCase):
-    """The allow-list refusal surface, pinned exactly as it surfaces
-    today: perfect terms, every term failing at once, final payment."""
+    """The allow-list refusal surface: perfect terms and a final
+    payment carry RECIPIENT_SENDER_NOT_ALLOWED (proven by the
+    listed-sender probe); every term failing at once stays a plain
+    TX_REJECTED with no code — the probe still refuses, so nothing
+    is attributed on a guess."""
 
     def setUp(self):
         super().setUp()
@@ -462,10 +465,10 @@ class TestAllowlistSurfaceNative(_VarianHarness, unittest.TestCase):
         escrow_before = self._escrow_total()
         res = self._park_terms(sender=STRANGER, sk=SK_MALLORY, **GOOD_TERMS)
         self.assertFalse(res["ok"], res)
-        self.assertEqual(res.get("code"), "TX_REJECTED", res)
-        self.assertNotIn("RECIPIENT_", json.dumps(res), res)
+        self.assertEqual(res.get("code"), "RECIPIENT_SENDER_NOT_ALLOWED", res)
         self.assertEqual(
-            res.get("details", {}).get("recipient_policy", {}), {}, res)
+            res.get("details", {}).get("recipient_policy", {}).get("code"),
+            "RECIPIENT_SENDER_NOT_ALLOWED", res)
         self.assertEqual(db.get_mempool_txs(), [])
         self.assertEqual(self._escrow_total(), escrow_before)
 
@@ -485,8 +488,7 @@ class TestAllowlistSurfaceNative(_VarianHarness, unittest.TestCase):
         recip_before, stranger_before = self._bal(RECIPIENT), self._bal(STRANGER)
         res = self._queue_transfer(STRANGER, RECIPIENT, 101, SK_MALLORY)
         self.assertFalse(res["ok"], res)
-        self.assertEqual(res.get("code"), "TX_REJECTED", res)
-        self.assertNotIn("RECIPIENT_", json.dumps(res), res)
+        self.assertEqual(res.get("code"), "RECIPIENT_SENDER_NOT_ALLOWED", res)
         self.assertEqual(db.get_mempool_txs(), [])
         self._seal_empty(1)
         self.assertEqual(self._bal(RECIPIENT), recip_before)

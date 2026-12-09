@@ -2135,6 +2135,22 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                             f" max_allowance_30d="
                                             f"{recip_info.get('max_allowance_30d')}"
                                         )
+                                    if recip_info.get("hold") is not None:
+                                        # Hold+facts joint refusal: the
+                                        # measured hold rides along.
+                                        log_line += (
+                                            f" hold={recip_info.get('hold')} "
+                                            f"unit={recip_info.get('unit')}"
+                                        )
+                                elif recip_info["reason"] == \
+                                        "recipient_sender_not_allowed":
+                                    log_line = (
+                                        "Transfer rejected by recipient policy "
+                                        f"(recipient_sender_not_allowed, "
+                                        f"o5={recip_info.get('o5')}): "
+                                        f"code=RECIPIENT_SENDER_NOT_ALLOWED "
+                                        f"sender={recip_info.get('sender')}"
+                                    )
                                 elif recip_info["reason"] == "recipient_max_hold":
                                     # The log line is the persisted detail
                                     # trail for a dropped tx, so it carries

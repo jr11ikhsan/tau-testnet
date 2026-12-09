@@ -3748,6 +3748,9 @@ function explainRecipientRefusal(code) {
         case 'RECIPIENT_MAX_HOLD':
             return 'The recipient\'s rule caps how long a payment to them may be parked. '
                 + 'Release the payment sooner (a shorter hold), or ask the recipient to raise their cap.';
+        case 'RECIPIENT_SENDER_NOT_ALLOWED':
+            return 'Your address is not on the recipient\'s allow-list. '
+                + 'Only the recipient can change that rule — ask them to allow your address, or pay a different address.';
         case 'RECIPIENT_POLICY':
         case 'recipient_policy_block':
             return 'The recipient\'s incoming-payments rule refused this payment. '

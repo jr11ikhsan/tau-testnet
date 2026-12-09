@@ -567,8 +567,10 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
 
     The mirror of the sender-clause check above, judged through the same
     consensus helper apply uses (sender_policy.recipient_clause_blocks), so
-    admission and apply never disagree: an allow-list refusal is a plain
-    TX_REJECTED; a hold refusal carries the RECIPIENT_MAX_HOLD code with the
+    admission and apply never disagree: an allow-list refusal proven by
+    the gate's listed-sender probe carries RECIPIENT_SENDER_NOT_ALLOWED
+    (unproven, it stays a plain TX_REJECTED); a hold refusal carries the
+    RECIPIENT_MAX_HOLD code with the
     measured hold and — only when the gate verified it against this payer's
     own evaluation — the recipient's actual cap. A condition-fact refusal
     (parts 3-4) carries its own code with the measured fact, and for the
@@ -583,18 +585,22 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
         return None
     if info.get("reason") in (
             "recipient_allowance_limit", "recipient_refund_delay",
-            "recipient_expiry", "recipient_condition_block"):
+            "recipient_expiry", "recipient_condition_block",
+            "recipient_sender_not_allowed"):
         details = {
             k: v for k, v in info.items()
             if k not in ("o5", "recipient", "reason")
         }
         code = info.get("code") or "RECIPIENT_CONDITION_BLOCK"
+        cause = ("the sender is not on the recipient's allow-list"
+                 if code == "RECIPIENT_SENDER_NOT_ALLOWED"
+                 else "its condition terms")
         return _qt_err(
             code,
             (
                 f"Transaction rejected: the recipient's policy refused "
-                f"transfer #{transfer_index} ({transfer_details}) on its "
-                f"condition terms ({code}). Policy output: {info.get('o5')}"
+                f"transfer #{transfer_index} ({transfer_details}): "
+                f"{cause} ({code}). Policy output: {info.get('o5')}"
             ),
             transfer_index=transfer_index,
             recipient_policy=details,

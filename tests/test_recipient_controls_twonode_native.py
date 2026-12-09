@@ -27,7 +27,7 @@ Scenario, asserted at checkpoints on BOTH nodes:
   (b) a refused inbound transfer costs no fee on both nodes — refused at
       admission on the proposer, and refused at apply on both: the block
       candidate carrying it is dry-run through the real engine on each node
-      (the verdict is invalid / recipient_policy_block) and then ingested
+      (the verdict is invalid / recipient_sender_not_allowed) and then ingested
       through process_new_block, leaving every balance and sequence
       untouched;
   (c) mid-flight tightening: with a 600-second park cap in force a 540s
@@ -673,7 +673,7 @@ def test_recipient_controls_two_node_parity(tmp_path):
         verdict = record["verdicts"]["b_apply"]
         assert verdict["invalid"] == ["twonode-unlisted"], verdict
         assert verdict["reasons"] == {
-            "twonode-unlisted": "recipient_policy_block"}, verdict
+            "twonode-unlisted": "recipient_sender_not_allowed"}, verdict
     assert prop["verdicts"]["b_apply"] == foll["verdicts"]["b_apply"]
     for before, after in (("b_admission", "b_apply"),):
         assert cp[after]["balances"] == cp[before]["balances"]

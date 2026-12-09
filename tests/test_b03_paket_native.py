@@ -14,13 +14,15 @@ paths on the real Tau engine:
 - all conditions satisfied: a final payment settles and a termed park
   escrows;
 - each condition failing alone refuses with its own code
-  (RECIPIENT_MAX_HOLD / RECIPIENT_ALLOWANCE_LIMIT /
-  RECIPIENT_REFUND_DELAY / RECIPIENT_EXPIRY), the allow-list refusal
-  measured as it actually surfaces today, and the same refusal
-  repeated returns the same code (determinism);
+  (RECIPIENT_SENDER_NOT_ALLOWED / RECIPIENT_MAX_HOLD /
+  RECIPIENT_ALLOWANCE_LIMIT with the verified 2_000 cap printed under
+  the combined clause / RECIPIENT_REFUND_DELAY / RECIPIENT_EXPIRY),
+  the allow-list refusal moving no balance, sequence, mempool entry
+  or escrow, and the same refusal repeated returns the same code
+  (determinism);
 - combined violations: two facts failing together report
   RECIPIENT_CONDITION_BLOCK with every measured fact; a hold+fact
-  failure is measured as it surfaces, whatever that is;
+  failure reports the same joint code with hold and unit;
 - a clause that requires refundability refuses refund-never terms
   with RECIPIENT_REFUND_DELAY / timing "never";
 - the approval route under the combined clause: release settles when
@@ -143,14 +145,32 @@ class TestCombinedEvaluatorNative(_PaketHarness, unittest.TestCase):
     def test_each_condition_refuses_with_its_code(self):
         escrow_before = self._escrow_total()
 
-        # Allow-list: unlisted sender, every term good. Measured as it
-        # surfaces today: a plain TX_REJECTED with no RECIPIENT_* code
-        # and no recipient_policy details (the proposed
-        # RECIPIENT_SENDER_NOT_ALLOWED is not emitted by this gate).
+        # Allow-list: unlisted sender, every term good. The gate proves
+        # the cause by re-judging with the listed literal as sender
+        # (everything else unchanged) and emits
+        # RECIPIENT_SENDER_NOT_ALLOWED. End to end the refusal moves
+        # nothing: balances, sequence, mempool and escrow are exactly
+        # as before — the refused park pays no fee.
+        state_before = (
+            chain_state._balances.get(STRANGER, 0),
+            chain_state._balances.get(RECIPIENT, 0),
+            chain_state.get_sequence_number(STRANGER),
+            db.get_mempool_txs(),
+            self._escrow_total(),
+        )
         res = self._park_terms(sender=STRANGER, sk=SK_MALLORY, **GOOD_TERMS)
         self.assertFalse(res["ok"], res)
-        self.assertNotIn("RECIPIENT_", json.dumps(res), res)
-        self.assertEqual(self._policy(res), {}, res)
+        self.assertEqual(res.get("code"), "RECIPIENT_SENDER_NOT_ALLOWED", res)
+        self.assertEqual(
+            self._policy(res)["code"], "RECIPIENT_SENDER_NOT_ALLOWED", res)
+        self.assertEqual(self._policy(res)["sender"], STRANGER, res)
+        self.assertEqual(state_before, (
+            chain_state._balances.get(STRANGER, 0),
+            chain_state._balances.get(RECIPIENT, 0),
+            chain_state.get_sequence_number(STRANGER),
+            db.get_mempool_txs(),
+            self._escrow_total(),
+        ))
 
         # Hold cap: 700 s against the 600 s cap, terms good.
         res = self._park_terms(hold_seconds=700, **GOOD_TERMS)
@@ -164,12 +184,13 @@ class TestCombinedEvaluatorNative(_PaketHarness, unittest.TestCase):
         self.assertFalse(res["ok"], res)
         self.assertIn("RECIPIENT_ALLOWANCE_LIMIT", json.dumps(res), res)
         self.assertEqual(self._policy(res)["allowance_30d"], 2142, res)
-        # Measured: under the COMBINED clause the gate does not verify
-        # the allowance cap (cap_kind "rule", no number printed),
-        # unlike the single-condition clause where 2_000 is verified
-        # and printed. Pinned as measured.
-        self.assertEqual(self._policy(res)["cap_kind"], "rule", res)
-        self.assertNotIn("max_allowance_30d", self._policy(res), res)
+        # Under the COMBINED clause the allowance cap is verified and
+        # printed too: paren-scope branch attribution names the i28
+        # change point in the seconds context (it sits outside the
+        # hold guards' groups), and threshold verification against
+        # this payer's actual evaluation confirms 2_000.
+        self.assertEqual(self._policy(res)["cap_kind"], "threshold", res)
+        self.assertEqual(self._policy(res)["max_allowance_30d"], 2000, res)
         # Determinism: the identical refusal repeats identically.
         res2 = self._park_terms(**bad)
         self.assertEqual(
@@ -203,15 +224,18 @@ class TestCombinedEvaluatorNative(_PaketHarness, unittest.TestCase):
         self.assertEqual(policy["allowance_30d"], 2142, res)
         self.assertEqual(policy["refund_delay"], 7201, res)
 
-        # Hold + allowance failing together, measured as it surfaces:
-        # hold attribution needs hold-0 to admit (it does not, the
-        # allowance still fails) and fact attribution needs one fact
-        # to admit at the over-cap hold (none does) — so this surfaces
-        # as the plain policy refusal with no code. Pinned as measured.
+        # Hold + allowance failing together: hold-0 alone still
+        # refuses, zeroed facts at the full hold still refuse, hold-0
+        # with zeroed facts admits — the joint code with the measured
+        # hold, unit and facts.
         res = self._park_terms(
             hold_seconds=700, **dict(GOOD_TERMS, allowance_amount=500))
         self.assertFalse(res["ok"], res)
-        self.assertNotIn("RECIPIENT_", json.dumps(res), res)
+        self.assertIn("RECIPIENT_CONDITION_BLOCK", json.dumps(res), res)
+        policy = self._policy(res)
+        self.assertEqual(policy["hold"], 700, res)
+        self.assertEqual(policy["unit"], "seconds", res)
+        self.assertEqual(policy["allowance_30d"], 2142, res)
 
     def test_refund_never_refused_when_clause_requires_it(self):
         self._install_clause(RECIPIENT, REFUND_REQUIRED_BODY)

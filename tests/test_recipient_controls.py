@@ -159,7 +159,9 @@ def test_allowlist_refusal_is_not_a_hold_refusal():
     blocked, info = sender_policy.recipient_clause_blocks(
         _clause_for({(ap.BOB, 5): body}), ap.BOB, values,
         hold=0, context=1, pool="apply")
-    assert blocked is True and info["reason"] == "recipient_policy_block"
+    assert blocked is True
+    assert info["reason"] == "recipient_sender_not_allowed"
+    assert info["code"] == "RECIPIENT_SENDER_NOT_ALLOWED"
 
 
 def test_hold_refusal_carries_the_verified_cap():
@@ -572,7 +574,7 @@ def test_allowlist_admission_and_apply():
         [bad_tx], lm=lm,
         balances={ap.ALICE: 100000, ap.STRANGER: 1000, ap.BOB: 0})
     assert bad_tx["tx_id"] in result.invalid_tx_ids
-    assert _reason(result, bad_tx) == "recipient_policy_block"
+    assert _reason(result, bad_tx) == "recipient_sender_not_allowed"
     assert ap._balances(result)[ap.BOB] == 0
     assert ap._balances(result)[ap.STRANGER] == 1000, \
         "a refused payment pays no fee"
@@ -840,7 +842,8 @@ def test_admission_allowlist_refuses_an_unlisted_payer(admission):
         "admission", _ev(body, allowlist_verdict(carol), pool="admission"))
     with patch(CLAUSE_VIEW, side_effect=_clause_side_effect({(RECIPIENT, 5): body})):
         res = _queue_transfer()
-    assert res["ok"] is False and res["code"] == "TX_REJECTED"
+    assert res["ok"] is False
+    assert res["code"] == "RECIPIENT_SENDER_NOT_ALLOWED", res
     assert "recipient's policy" in res["message"]
     assert db.get_mempool_txs() == []
 

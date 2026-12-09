@@ -411,9 +411,17 @@ def _branch_change_points(body, context: int, fed: dict = None,
       else (arithmetic, a comparison with i16 or the stream itself, a
       stream this payment does not fix) means the branch's threshold is
       not a fixed set of points, and no cap is named;
-    - comparisons in other branches are that branch's business: they are
-      attributed by the same positional i16-guard rule the extractor has
-      always used and checked when that branch's cap is named.
+    - comparisons in other branches are that branch's business: a mention
+      belongs to an i16 guard only when it sits inside that guard's
+      parenthesised group, in the same top-level disjunct as the guard
+      (``(i16 = 2 && i17 > 600)`` scopes its i17; the ``i16 = 0`` of
+      ``(i16 = 0 || (... && i28 <= 2000))`` does not scope the other
+      disjunct). A mention inside no guard's group applies to every
+      context — that is what lets a combined clause's allowance cap,
+      written after the hold guards, name its change point in the
+      seconds context. A mention scoped by two different guards at once
+      names no cap. The threshold verification downstream remains the
+      guard against printing a wrong number either way.
 
     Returns the sorted, de-duplicated polarity-adjusted bounds (the same
     operator-to-cap mapping the literal extractor has always used); the
@@ -428,22 +436,73 @@ def _branch_change_points(body, context: int, fed: dict = None,
     cmp_re, cmp_flipped_re, stream_cmp_re, stream_cmp_flipped_re, \
         mention_re = _stream_patterns(stream)
     scrubbed = strip_clause_comments(body)
-    guards = [
-        (m.start(), _literal_value(m, 1)) for m in _CONTEXT_GUARD_RE.finditer(scrubbed)
+
+    # Parenthesis groups, matched once: (open, close) index pairs.
+    groups = []
+    stack = []
+    for pos, ch in enumerate(scrubbed):
+        if ch == "(":
+            stack.append(pos)
+        elif ch == ")" and stack:
+            groups.append((stack.pop(), pos))
+    if stack:
+        return None  # unbalanced text names no cap soundly
+
+    def guard_scope(match):
+        """The (start, end) span a guard scopes: its smallest enclosing
+        parenthesis group, narrowed to the top-level disjunct of that
+        group the guard itself sits in — a guard in one disjunct of an
+        ``||`` says nothing about the other. None when the guard sits in
+        no group at all (it then scopes nothing)."""
+        enclosing = [
+            (o, c) for o, c in groups if o < match.start() and match.end() <= c
+        ]
+        if not enclosing:
+            return None
+        open_pos, close_pos = min(enclosing, key=lambda g: g[1] - g[0])
+        # Split the group's interior at top-level `||`.
+        depth = 0
+        seg_start = open_pos + 1
+        pos = seg_start
+        while pos < close_pos:
+            ch = scrubbed[pos]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif depth == 0 and scrubbed.startswith("||", pos):
+                if seg_start <= match.start() < pos:
+                    return seg_start, pos
+                seg_start = pos + 2
+                pos += 1
+            pos += 1
+        return seg_start, close_pos
+
+    scopes = [
+        (guard_scope(m), _literal_value(m, 1))
+        for m in _CONTEXT_GUARD_RE.finditer(scrubbed)
     ]
+    scopes = [(span, val) for span, val in scopes if span is not None]
 
     def branch_of(pos: int):
-        branch = None
-        for gpos, gval in guards:
-            if gpos < pos:
-                branch = gval
-            else:
-                break
-        return branch
+        """The one context `pos` is scoped to, None when it applies to
+        every context, or -1 when two different guards scope it."""
+        owners = {
+            val for (start, end), val in scopes if start <= pos < end
+        }
+        if not owners:
+            return None
+        if len(owners) > 1:
+            return -1
+        return owners.pop()
 
     def in_branch(pos: int) -> bool:
-        return not guards or branch_of(pos) == context
+        branch = branch_of(pos)
+        return branch is None or branch == context
 
+    if any(branch_of(m.start()) == -1
+           for m in mention_re.finditer(scrubbed)):
+        return None
     mentions = [
         m.start() for m in mention_re.finditer(scrubbed)
         if in_branch(m.start())
@@ -515,8 +574,10 @@ def extract_candidate_cap(body, context: int, values: dict = None,
     A HINT, never a verdict: the caller verifies the candidate against the
     clause's actual evaluation before printing it (see
     `recipient_clause_blocks`). Change points are branch-aware — a
-    comparison is attributed to the i16 branch whose guard most recently
-    precedes it in the ternary chain — and per-branch restrictive (the
+    comparison is attributed to an i16 guard only inside that guard's
+    parenthesised group (same top-level disjunct); a comparison outside
+    every guard group applies to all contexts — and per-branch
+    restrictive (the
     minimum bound in the branch), never a global "most restrictive wins"
     over the whole clause, which would print one counterparty's cap to
     another. A comparison against another stream counts only when
@@ -639,6 +700,41 @@ def _fact_refusal(body, values: dict, *, idx: int, fact_values: dict,
     }
 
 
+# An allow-list literal: the sender stream compared for equality against
+# a full-width bv[384] key literal, either side of the `=`.
+_SENDER_LITERAL_RES = (
+    re.compile(
+        r"\bi3\s*\[\s*t\s*\]\s*(?::\s*bv\s*\[\s*384\s*\])?\s*=\s*"
+        r"\{\s*#x([0-9a-fA-F]+)\s*\}\s*:\s*bv\s*\[\s*384\s*\]"
+    ),
+    re.compile(
+        r"\{\s*#x([0-9a-fA-F]+)\s*\}\s*:\s*bv\s*\[\s*384\s*\]\s*=\s*"
+        r"\bi3\s*\[\s*t\s*\]\s*(?::\s*bv\s*\[\s*384\s*\])?"
+    ),
+)
+
+# Past this many distinct listed senders the allow-list probe stops
+# rather than evaluating the clause once per literal on the refusal path.
+_MAX_SENDER_LITERALS = 24
+
+
+def _listed_senders(body) -> list:
+    """The distinct bv[384] key literals the clause compares i3 against,
+    normalised to bare 96-hex-digit keys, in first-appearance order."""
+    if not body:
+        return []
+    from consensus.rule_offers import strip_clause_comments
+
+    scrubbed = strip_clause_comments(body)
+    found = []
+    for pattern in _SENDER_LITERAL_RES:
+        for match in pattern.finditer(scrubbed):
+            key = _padded_key_literal(match.group(1))
+            if key not in found:
+                found.append(key)
+    return found[:_MAX_SENDER_LITERALS]
+
+
 def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
                             hold: int, context: int, pool: str,
                             timeout=_SESSION_DEFAULT,
@@ -652,9 +748,15 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
     inbound-capable clause (the neutral default — nothing was evaluated).
     On a block, `info` carries the receipt fields:
 
-    - reason "recipient_policy_block" (allow-list refusal), or
-      "recipient_max_hold" when re-judging the same transfer at hold 0
-      admits it — the block was caused by the hold alone;
+    - reason "recipient_sender_not_allowed" when re-judging the same
+      transfer with the sender replaced by a bv[384] literal the clause
+      itself lists on i3 — everything else unchanged — admits it: the
+      block was caused by the sender not being listed. An unlisted
+      sender whose terms also fail keeps the plain
+      "recipient_policy_block" (the probe still refuses), so no code is
+      ever attributed on a guess;
+    - reason "recipient_max_hold" when re-judging the same transfer at
+      hold 0 admits it — the block was caused by the hold alone;
     - for a hold refusal: the measured `hold` and its `unit`, plus the cap
       ONLY when verified against this payer's actual evaluation
       (`cap_kind` "threshold" with `max_hold_seconds`/`max_hold_blocks`),
@@ -665,7 +767,10 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
       "recipient_expiry" — with the measured fact, and for the allowance
       a verified cap under the same rules as the hold — else, when the
       facts only explain the block together, "recipient_condition_block"
-      with every measured fact.
+      with every measured fact; the same code when hold and facts only
+      explain it together (hold 0 alone still refuses, zeroed facts at
+      the full hold still refuse, hold 0 with zeroed facts admits),
+      carrying the measured hold and unit alongside the facts.
     """
     body = clause_for(recipient, tau_defs.USER_POLICY_STREAM_INDEX)
     if not body or not clause_is_inbound_capable(body):
@@ -677,10 +782,11 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
             fact_values[idx] = int(value)
     zero_facts = {idx: 0 for idx in fact_values}
 
-    def judge(h, fv):
+    def judge(h, fv, vals=None):
         blocked, _ = clause_blocks(
             body, recipient_hold_inputs(
-                values, hold=h, context=context, facts=fv),
+                values if vals is None else vals,
+                hold=h, context=context, facts=fv),
             pool=pool, timeout=timeout,
         )
         return blocked
@@ -771,6 +877,53 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
             "cap_kind": "rule",
         })
         return True, info
+
+    # Hold and facts together may: hold 0 with the facts unchanged
+    # refused above, zeroed facts at the full hold refused just above,
+    # and neither alone admits — if hold 0 with zeroed facts admits,
+    # the two causes are proven jointly and reported together.
+    if int(hold) > 0 and any(fact_values.values()) \
+            and not judge(0, zero_facts):
+        info.update({
+            "reason": "recipient_condition_block",
+            "code": "RECIPIENT_CONDITION_BLOCK",
+            "hold": int(hold),
+            "unit": "seconds"
+                    if context == tau_defs.CONTEXT_INCOMING_TIME_PARK
+                    else "blocks",
+            "allowance_30d": fact_values[tau_defs.ALLOWANCE_STREAM_INDEX],
+            "refund_delay": fact_values[tau_defs.REFUND_DELAY_STREAM_INDEX],
+            "expiry_seconds": fact_values[tau_defs.EXPIRY_STREAM_INDEX],
+            "cap_kind": "rule",
+        })
+        return True, info
+
+    # Was it the allow-list? Replace the sender with a literal the
+    # clause itself lists on i3, everything else — hold, context,
+    # facts, amount — exactly as judged: if that admits, the sender
+    # not being listed caused the block. If every listed literal still
+    # refuses (bad terms, an amount floor, anything else), no code is
+    # attributed.
+    for listed in _listed_senders(body):
+        trial = dict(values or {})
+        for alias in (3, "3", "i3"):
+            trial.pop(alias, None)
+        trial[3] = "{ #x" + listed + " }:bv[384]"
+        if not judge(int(hold), fact_values, vals=trial):
+            sender = None
+            for alias in (3, "3", "i3"):
+                raw = (values or {}).get(alias)
+                if raw is not None:
+                    match = re.search(r"#x([0-9a-fA-F]+)", str(raw))
+                    sender = _padded_key_literal(
+                        match.group(1)) if match else str(raw)
+                    break
+            info.update({
+                "reason": "recipient_sender_not_allowed",
+                "code": "RECIPIENT_SENDER_NOT_ALLOWED",
+                "sender": sender,
+            })
+            return True, info
 
     return True, info
 
