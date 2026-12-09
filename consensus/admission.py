@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 import os
 import re
 import json
@@ -27,11 +27,23 @@ from consensus.rule_offers import (
     screen_clause_structure,
 )
 from consensus.facade import TipAdmissionView
+from consensus.rule_fragment import (
+    FRAGMENT_CODE,
+    RULE_FRAGMENT_PREFIX,
+    TEMPORAL_REFERENCE_PHRASE,
+    RuleFragmentError,
+    RuleShape,
+    clause_unit,
+    parse_rule_unit,
+)
+from consensus.clause_registry import clause_corpus_label
 from consensus.approvals import (
     MAX_APPROVAL_WINDOW_BLOCKS,
+    audit_recipient_stream_collisions,
     audit_stream_collisions,
     MAX_PENDING_REQUESTS_PER_APPROVER,
     approval_slots_active,
+    recipient_policy_active,
     MAX_PENDING_REQUESTS_PER_SENDER,
     STATUS_OPEN,
     TX_TYPE_APPROVAL_REQUEST,
@@ -43,6 +55,7 @@ from consensus.approvals import (
     parse_rule_change_request_checked,
     parse_transfer_vote,
     screen_policy_widths,
+    screen_recipient_stream_widths,
     screen_slot_widths,
     screen_stream_widths,
     validate_request_shape,
@@ -69,6 +82,9 @@ from consensus.governance import (
     HOST_CONTRACT_PATCH_KEYS,
     validate_fee_beneficiary,
     validate_approval_slots_active,
+    validate_recipient_policy_active,
+    validate_shared_rule_limits,
+    SharedRuleLimits,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,7 +104,7 @@ MAX_CUSTOM_INPUT_STREAMS = 16
 # pubkeys) and i5 (block timestamp) are NOT mocked — they are immutable in the
 # transfer tuple / injected by consensus, hence identical at admission and apply,
 # so recipient-aware and time-aware policy rules are deterministic across both and
-# are permitted. Fee/policy rules may scope on i12 (sender), i3/i4 (from/to), i5
+# are permitted. Fee/policy rules may read i12 (sender), i3/i4 (from/to), i5
 # (time) and i1 (amount). See tau_defs.py "DETERMINISM CONSTRAINT".
 APPLY_MOCKED_INPUT_STREAMS = ("i2",)
 
@@ -148,22 +164,47 @@ def screen_reserved_rule_outputs(rule_text: str) -> Optional[str]:
 # Lookback is global to the evaluator's spec: one unit reading another step
 # leaves every output at 0 for the steps after each later revision or rebuild.
 TEMPORAL_REFERENCE_CODE = "TEMPORAL_REFERENCE"
-_TEMPORAL_REFERENCE_PHRASE = "reads a step other than the current one"
+RULE_FRAGMENT_CODE = FRAGMENT_CODE
+RULE_FRAGMENT_REASON = "rule_fragment"
 
 
-def screen_temporal_rule(rule_text: str) -> Optional[str]:
-    """Error text when a user rule references any step other than `[t]`."""
-    ref = _temporal_backreference([rule_text])
-    if ref is None:
-        return None
-    return (
-        f"rule {_TEMPORAL_REFERENCE_PHRASE} ({ref}); user rules may reference "
-        f"[t] only."
-    )
+def screen_rule_fragment(unit_text: str) -> Optional[str]:
+    """Error text when `unit_text` is not one `always ( ... )` unit of the admitted syntax.
+
+    The single entry point every admission and apply screen goes through.
+    """
+    return _parse_fragment(unit_text)[1]
+
+
+def _parse_fragment(unit_text: str) -> Tuple[Optional[RuleShape], Optional[str]]:
+    try:
+        return parse_rule_unit(unit_text), None
+    except RuleFragmentError as exc:
+        if exc.temporal_reference:
+            return None, exc.message
+        return None, RULE_FRAGMENT_PREFIX + exc.message
 
 
 def is_temporal_reference_error(error_text: Optional[str]) -> bool:
-    return bool(error_text) and _TEMPORAL_REFERENCE_PHRASE in error_text
+    return bool(error_text) and TEMPORAL_REFERENCE_PHRASE in error_text
+
+
+def is_rule_fragment_error(error_text: Optional[str]) -> bool:
+    return bool(error_text) and RULE_FRAGMENT_PREFIX in error_text
+
+
+def revision_fragment_error(revisions) -> Optional[str]:
+    """First fragment error among consensus revisions as the engine receives them."""
+    import tau_native
+
+    for revision in revisions or []:
+        if isinstance(revision, str):
+            error = screen_rule_fragment(
+                tau_native.TauInterface.preprocess_spec_text(revision)
+            )
+            if error:
+                return error
+    return None
 
 
 class AdmissionResult:
@@ -210,6 +251,8 @@ def _admission_from_domain_error(domain_error: str, prefix: str = "") -> Admissi
     msg = f"{prefix}{domain_error}" if prefix else domain_error
     if is_temporal_reference_error(domain_error):
         return format_error(msg, code=TEMPORAL_REFERENCE_CODE)
+    if is_rule_fragment_error(domain_error):
+        return format_error(msg, code=RULE_FRAGMENT_CODE)
     mismatch = _width_mismatch_details(domain_error)
     if mismatch:
         return format_error(msg, code="WIDTH_MISMATCH", **mismatch)
@@ -245,23 +288,38 @@ class UserRuleRejection(NamedTuple):
     details: Optional[Dict] = None
 
 
+_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
+
+
+def _sender_key_value(sender_pubkey: Optional[str]) -> Optional[int]:
+    if not isinstance(sender_pubkey, str) or _HEX_RE.fullmatch(sender_pubkey) is None:
+        return None
+    return int(sender_pubkey, 16)
+
+
 def screen_user_rule_text(
-    rule_text: str, eligibility_mode: str, slots_active: bool
+    rule_text: str, eligibility_mode: str, slots_active: bool, sender_pubkey: Optional[str]
 ) -> Optional[UserRuleRejection]:
     """Screens for an accumulated op-0 rule, run by admission and by block apply.
 
     A proposer can include a tx that never passed admission, so apply must refuse
     exactly what admission refuses.
     """
+    import tau_native
+
+    shape, fragment_error = _parse_fragment(
+        tau_native.TauInterface.preprocess_spec_text(rule_text)
+    )
+    if is_temporal_reference_error(fragment_error):
+        return UserRuleRejection(fragment_error, "temporal_reference", TEMPORAL_REFERENCE_CODE)
+    if fragment_error:
+        return UserRuleRejection(fragment_error, RULE_FRAGMENT_REASON, RULE_FRAGMENT_CODE)
+
     # A user rule on a consensus-owned output forges verdicts or fees, or makes the spec unsat.
     # Governance revisions are exempt because writing those streams is their job.
     reserved_error = screen_reserved_rule_outputs(rule_text)
     if reserved_error:
         return UserRuleRejection(reserved_error, "reserved_output_stream", "TX_REJECTED")
-
-    temporal_error = screen_temporal_rule(rule_text)
-    if temporal_error:
-        return UserRuleRejection(temporal_error, "temporal_reference", TEMPORAL_REFERENCE_CODE)
 
     # A balance-reading fee rule is quoted against the current head but charged
     # against the parent block, so the sender pays a different fee than quoted.
@@ -295,21 +353,29 @@ def screen_user_rule_text(
             "TX_REJECTED",
         )
 
-    # o8 is shared across senders, so an unscoped write taxes fees for all.
-    # A reference is not proof of gating; this catches the accidental global rule only.
+    # o8 is shared across senders, so a fee rule must be fenced to its author's own key.
     policy_out = _streams_referenced(rule_text, ("o8",))
-    if policy_out and not _streams_referenced(rule_text, ("i12", "i3")):
-        return UserRuleRejection(
-            f"user_tx rule text writes shared policy stream '{policy_out[0]}' "
-            f"without a sender scope: it would apply to every account on the "
-            f"network. Guard the rule on your own identity — reference i12 "
-            f"(sender pubkey) or i3 (from address), e.g. "
-            f"always ((i12[t]:bv[384] = {{ #x<your pubkey> }}:bv[384]) -> "
-            f"{policy_out[0]}[t]:bv[24] = {{ #x000000 }}:bv[24]).",
-            "unscoped_user_rule",
-            "UNSCOPED_USER_RULE",
-            {"stream": policy_out[0]},
-        )
+    if policy_out:
+        own = _sender_key_value(sender_pubkey)
+        guard = shape.sender_guard if shape is not None else None
+        if own is None or guard != own:
+            if guard is not None and own is not None:
+                problem = "its i12 guard names a different account than the sender"
+            else:
+                problem = "it is not guarded on the sender's own key"
+            return UserRuleRejection(
+                f"user_tx rule text writes shared policy stream '{policy_out[0]}' "
+                f"but {problem}: a fee rule applies to every account unless it is "
+                f"fenced to its author. Write it as a ternary assigning "
+                f"the stream on both branches, e.g. "
+                f"always ((i12[t]:bv[384] = {{ #x<your pubkey> }}:bv[384]) ? "
+                f"{policy_out[0]}[t]:bv[24] = {{ #x000000 }}:bv[24] : "
+                f"{policy_out[0]}[t]:bv[24] = {{ #x000000 }}:bv[24]). "
+                f"with your own sender pubkey.",
+                "unscoped_user_rule",
+                "UNSCOPED_USER_RULE",
+                {"stream": policy_out[0]},
+            )
 
     # Per-stream typing is process-global and sticky, so a bv[16] or untyped
     # o5/o8 write pins the interpreter for everyone, even from a scoped rule.
@@ -323,6 +389,67 @@ def screen_user_rule_text(
         )
 
     return None
+
+
+RULE_BUDGET_CODE = "RULE_BUDGET"
+RULE_BUDGET_REASON = "shared_rule_budget"
+
+
+def counts_toward_shared_budget(rule_text: str) -> bool:
+    """Whether an op-0 rule accumulates in the shared spec, as opposed to registering an o5 clause."""
+    return tau_defs.USER_POLICY_STREAM_INDEX not in clause_output_streams(rule_text)
+
+
+def shared_rule_shape(rule_text: str) -> Optional[RuleShape]:
+    """The shape of the exact text `screen_user_rule_text` screens, or None if it is not one unit."""
+    import tau_native
+
+    try:
+        return parse_rule_unit(tau_native.TauInterface.preprocess_spec_text(rule_text))
+    except RuleFragmentError:
+        return None
+
+
+def shared_rule_budget_error(
+    shape: RuleShape, limits: SharedRuleLimits, count: int, nodes: int
+) -> Optional[str]:
+    """Why one more accumulated rule exceeds the limits, else None."""
+    if shape.nodes > limits.rule_nodes:
+        return f"rule has {shape.nodes} nodes; the limit is {limits.rule_nodes} per rule."
+    if shape.depth > limits.rule_depth:
+        return f"rule is {shape.depth} levels deep; the limit is {limits.rule_depth}."
+    if shape.unit_bytes > limits.rule_bytes:
+        return f"rule is {shape.unit_bytes} bytes; the limit is {limits.rule_bytes}."
+    if shape.max_width > limits.width:
+        return f"rule uses bv[{shape.max_width}]; the widest allowed is bv[{limits.width}]."
+    if count + 1 > limits.occurrences:
+        return (
+            f"the shared spec already holds {count} accepted rules; "
+            f"the limit is {limits.occurrences}."
+        )
+    if nodes + shape.nodes > limits.total_nodes:
+        return (
+            f"the shared spec holds {nodes} rule nodes and this rule adds "
+            f"{shape.nodes}; the limit is {limits.total_nodes}."
+        )
+    return None
+
+
+def screen_shared_rule_budget(
+    shape: RuleShape, limits: SharedRuleLimits, count: int, nodes: int
+) -> Optional[UserRuleRejection]:
+    """Budget screen for a rule that already passed `screen_user_rule_text`.
+
+    Shared by admission and block apply so both refuse the same rules.
+    """
+    error = shared_rule_budget_error(shape, limits, count, nodes)
+    if error is None:
+        return None
+    return UserRuleRejection(
+        f"user_tx rule exceeds the shared rule budget: {error}",
+        RULE_BUDGET_REASON,
+        RULE_BUDGET_CODE,
+    )
 
 
 def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> AdmissionResult:
@@ -365,6 +492,7 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
     reserved_ops = tau_defs.reserved_operation_keys(
         getattr(tip_view, "eligibility_mode", ""),
         approval_slots_active=slots_active,
+        recipient_policy_active=recipient_policy_active(tip_view),
     )
 
     for key, val in operations.items():
@@ -401,11 +529,24 @@ def validate_user_tx_reserved_domains(tx: Dict, tip_view: TipAdmissionView) -> A
         if routing is not None:
             return routing
 
-        rejection = screen_user_rule_text(rule_text, tip_view.eligibility_mode, slots_active)
+        rejection = screen_user_rule_text(
+            rule_text, tip_view.eligibility_mode, slots_active, tx.get("sender_pubkey")
+        )
         if rejection:
             return format_error(
                 rejection.error, code=rejection.code, **(rejection.details or {})
             )
+
+        budget = getattr(tip_view, "shared_rule_budget", None)
+        if (
+            isinstance(budget, tuple) and len(budget) == 3
+            and isinstance(budget[0], SharedRuleLimits)
+            and counts_toward_shared_budget(rule_text)
+        ):
+            shape = shared_rule_shape(rule_text)
+            rejection = shape and screen_shared_rule_budget(shape, *budget)
+            if rejection:
+                return format_error(rejection.error, code=rejection.code)
 
     return success()
 
@@ -471,15 +612,14 @@ def _tip_effective_spec_texts():
 
     texts = []
     try:
-        # get_consensus_rules_state, NOT get_rules_state: the latter returns the
-        # application accumulation (it prefers `app` because the `u` state
-        # retention makes it a restoreable whole spec), so using it here audited
-        # the application rules twice and never looked at a consensus revision.
-        texts.append(("consensus_rules", chain_state.get_consensus_rules_state() or ""))
+        # The consensus rules, NOT the rules state: the rules state prefers
+        # the application accumulation, so it would audit the application
+        # rules twice and never look at a consensus revision.
+        texts.append(("consensus_rules", chain_state.get_committed_consensus_rules_state() or ""))
     except Exception:  # noqa: BLE001 - advisory read
         pass
     try:
-        texts.append(("application_rules", chain_state.get_application_rules_state() or ""))
+        texts.append(("application_rules", chain_state.get_committed_application_rules_state() or ""))
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -492,7 +632,7 @@ def _tip_effective_spec_texts():
     try:
         for row in db.load_rule_clauses() or []:
             texts.append(
-                ("clause_%s_o%s" % (str(row["acceptor_pubkey"])[:10], row["target_stream"]),
+                (clause_corpus_label(str(row["acceptor_pubkey"]), row["target_stream"]),
                  row["clause_body"])
             )
     except Exception:  # noqa: BLE001
@@ -548,6 +688,19 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
                 "approval_slots_active cannot be activated on this chain: "
                 + "; ".join(findings)
             )
+    if "recipient_policy_active" in patch:
+        err = validate_recipient_policy_active(patch["recipient_policy_active"])
+        if err:
+            return f"recipient_policy_active: {err}"
+        # First phase of the two-phase activation, same as the approval
+        # slots above: refuse the proposal loudly here, because at the
+        # activation height the second phase can only decline to flip.
+        findings = audit_recipient_stream_collisions(_tip_effective_spec_texts())
+        if findings:
+            return (
+                "recipient_policy_active cannot be activated on this chain: "
+                + "; ".join(findings)
+            )
     if "vote_quorum" in patch:
         policy = patch["vote_quorum"]
         err = validate_quorum_policy(policy)
@@ -576,6 +729,10 @@ def _check_host_contract_patch(patch: dict, active_validators: Optional[Any] = N
         err = validate_fee_beneficiary(patch["fee_beneficiary"])
         if err:
             return f"Unsupported fee_beneficiary inside host_contract_patch: {err}"
+    if "shared_rule_limits" in patch:
+        err = validate_shared_rule_limits(patch["shared_rule_limits"])
+        if err:
+            return f"Unsupported shared_rule_limits inside host_contract_patch: {err}"
     return None
 
 
@@ -586,41 +743,6 @@ def revision_policy_width_error(revisions) -> Optional[str]:
             error = screen_policy_widths(revision)
             if error:
                 return error
-    return None
-
-
-def _temporal_backreference(revisions):
-    """The first stream reference whose time expression is not exactly `t`.
-
-    Grammar-based rather than string-matched: `i7[t-1]`, `i7[t - 1]` and `i7[3]`
-    are all references to something other than the current step, and a screen that
-    recognised only one spelling would be a screen in name only. Reuses the
-    structural scanner, which already parses a reference into stream, time
-    expression and annotation.
-
-    Fails closed on a stream-shaped token it cannot parse: an occurrence the
-    scanner does not understand cannot be shown to be current.
-    """
-    import tau_shrink
-
-    for revision in revisions or []:
-        if not isinstance(revision, str):
-            continue
-        text = _strip_tau_comments(revision)
-        try:
-            tokens = tau_shrink._tokenize(text)
-        except Exception:
-            return "unparsable rule text"
-        for pos, token in enumerate(tokens):
-            if token.kind == "streamref":
-                ref = tau_shrink._ref_of(token, pos)
-                if ref is None:
-                    return token.text.strip()
-                if ref.time_expr != "t":
-                    return f"{ref.io}{ref.index}[{ref.time_expr}]"
-            elif token.kind == "ident" and re.fullmatch(r"[io]\d+", token.text):
-                # a stream name the scanner could not resolve into a reference
-                return token.text
     return None
 
 
@@ -645,24 +767,17 @@ def validate_consensus_rule_update_payload(tx: Dict, tip_view: TipAdmissionView)
     if sum(len(rev.encode("utf-8")) for rev in tx["rule_revisions"]) > MAX_RULE_REVISIONS_BYTES:
         return format_error(f"'rule_revisions' total size exceeds MAX_RULE_REVISIONS_BYTES ({MAX_RULE_REVISIONS_BYTES}).")
 
-    # Header verification runs on an ISOLATED evaluator, because stepping the
-    # authoritative one for a header that may be verified twice, rejected, or
-    # never become a block corrupts the history every later transaction reads
-    # (measured: an advisory step changed the next verdict from 5 to 255). That
-    # isolated evaluator is reconstructed from rules, not from the input history,
-    # so it cannot answer a consensus rule that reads a PREVIOUS step.
-    #
-    # This is a boundary rather than a comment on purpose: today's consensus rules
-    # contain no back-reference, and nothing should be able to introduce one while
-    # the verifier cannot reproduce the history it would read.
-    temporal = _temporal_backreference(tx["rule_revisions"])
-    if temporal:
+    # Header verification runs on an isolated evaluator reconstructed from rules
+    # alone, so a revision that reads a previous step cannot be verified.
+    fragment_error = revision_fragment_error(tx["rule_revisions"])
+    if fragment_error:
         return format_error(
-            f"consensus rule revision reads a previous step ({temporal}). Header "
-            "verification runs on an evaluator reconstructed from rules alone, so "
-            "it cannot reproduce that history; such a revision is refused until "
-            "verification replays the execution journal.",
-            code="TEMPORAL_CONSENSUS_RULE",
+            f"consensus rule revision: {fragment_error}",
+            code=(
+                "TEMPORAL_CONSENSUS_RULE"
+                if is_temporal_reference_error(fragment_error)
+                else RULE_FRAGMENT_CODE
+            ),
         )
 
     width_error = revision_policy_width_error(tx["rule_revisions"])
@@ -921,6 +1036,10 @@ def validate_rule_offer_payload(tx: Dict, tip_view: TipAdmissionView) -> Admissi
     if domain_error:
         return _admission_from_domain_error(domain_error)
 
+    inactive = _recipient_policy_inactive_refusal(tip_view, body)
+    if inactive is not None:
+        return inactive
+
     return success({
         "offer_id": offer_id_hex,
         "clause_body": body,
@@ -935,9 +1054,9 @@ def _screen_clause_domains(body: str) -> Optional[str]:
     type a reserved input stream, and may reference [t] only. It may read i2:
     the policy evaluator is fed the parent-block balance at admission and apply.
     """
-    temporal_error = screen_temporal_rule(body)
-    if temporal_error:
-        return temporal_error
+    fragment_error = screen_rule_fragment(clause_unit(body))
+    if fragment_error:
+        return fragment_error
 
     writes = _streams_referenced(body, CONSENSUS_OWNED_OUTPUT_STREAMS)
     if writes:
@@ -960,12 +1079,31 @@ def _screen_clause_domains(body: str) -> Optional[str]:
         tau_defs.RULE_TEXT_CONTEXT_O5_CLAUSE,
         "tau_validator_set",
         approval_slots_active=True,
+        recipient_policy_active=True,
     )
     typed = _streams_referenced(body, reserved_inputs)
     if typed:
         return (
             "Shared rules may not reference reserved input streams: "
             + ", ".join(typed)
+        )
+
+    # A hold rule that reads i17 (the hold length) but never i16 (which unit
+    # the hold is denominated in) would judge seconds and blocks with one
+    # number: a 90-day height park would reach a seconds cap as a large
+    # number of "seconds", or a 10-minute time park would reach a blocks cap
+    # as 600 "blocks". Unit-blind hold rules are therefore undeployable —
+    # the author must branch on i16, which is also what makes the clause
+    # statically recognisable as inbound-capable.
+    from consensus import sender_policy
+
+    if sender_policy.clause_reads_hold_without_context(body):
+        return (
+            "Shared rules: a unit-blind recipient hold rule reads i17 (hold "
+            "length) without ever reading i16 (hold unit/context). i17 is "
+            "denominated in seconds for a time park and in blocks for a "
+            "height park, so the clause must branch on i16 to say which "
+            "unit its cap means."
         )
 
     return _screen_clause_widths_and_structure(body)
@@ -981,6 +1119,12 @@ def _screen_clause_widths_and_structure(body: str) -> Optional[str]:
     slot_error = screen_slot_widths(body)
     if slot_error:
         return "Shared rules: " + slot_error
+
+    # Same contract for the recipient-control streams the gate feeds: every
+    # i17/i16 mention typed bv[64], or the gate's own feed can be poisoned.
+    recipient_error = screen_recipient_stream_widths(body)
+    if recipient_error:
+        return "Shared rules: " + recipient_error
 
     # Same contract for o5 itself: an unguarded clause body still types the
     # shared policy stream, and a bv[16] unit here poisons the interpreter
@@ -1010,9 +1154,9 @@ GUARD_READABLE_INPUTS = frozenset({
 def _screen_guard_domains(body: str) -> Optional[str]:
     """Domain screen for a rule-change guard body: reads i1, i5 and the approval
     slots only, and writes o5 only."""
-    temporal_error = screen_temporal_rule(body)
-    if temporal_error:
-        return temporal_error
+    fragment_error = screen_rule_fragment(clause_unit(body))
+    if fragment_error:
+        return fragment_error
 
     scrubbed = _strip_tau_comments(body)
     for match in re.finditer(r"\bi(\d+)\b", scrubbed):
@@ -1115,6 +1259,10 @@ def validate_rule_offer_decision_payload(
     if domain_error:
         return _admission_from_domain_error(domain_error)
 
+    inactive = _recipient_policy_inactive_refusal(tip_view, body)
+    if inactive is not None:
+        return inactive
+
     refusal = _rule_change_refusal(
         tip_view, decision.actor_pubkey, tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER
     )
@@ -1192,6 +1340,10 @@ def validate_o5_clause_routing(
             domain_error, prefix="o5 policy rule rejected: "
         )
 
+    inactive = _recipient_policy_inactive_refusal(tip_view, body)
+    if inactive is not None:
+        return inactive
+
     sender = tx.get("sender_pubkey")
     if not isinstance(sender, str):
         return format_error("o5 policy rule needs a sender_pubkey.")
@@ -1227,6 +1379,35 @@ def _approvals_inactive_error() -> AdmissionResult:
         "feature activates by governance patch (approval_slots_active), which "
         "reserves the i18-i25 approval slots.",
         code="FEATURE_INACTIVE",
+    )
+
+
+def _recipient_policy_inactive_refusal(
+    tip_view: TipAdmissionView, body: str
+) -> Optional[AdmissionResult]:
+    """RECIPIENT_POLICY_INACTIVE refusal for an inbound-capable clause body
+    on a chain where recipient controls are not active, else None.
+
+    Acceptance #47.5 / #76.6: a node without the gate must refuse an
+    inbound rule at deploy with a clear reason rather than silently admit
+    a rule that never runs. Because every inbound-capable clause must read
+    i17 or i16 (the opt-in), the screen is complete — for allow-lists and
+    hold caps alike.
+    """
+    from consensus import sender_policy
+
+    if recipient_policy_active(tip_view):
+        return None
+    if not sender_policy.clause_is_inbound_capable(body):
+        return None
+    return format_error(
+        "Recipient-side policy is not active on this chain. This rule reads "
+        "i17/i16 (the recipient hold/context streams) or i28/i29/i32 (the "
+        "recipient condition-fact streams), so it could only run as an "
+        "inbound recipient rule; the feature activates by governance "
+        "patch (recipient_policy_active), which reserves i17, i16, i28, "
+        "i29 and i32.",
+        code="RECIPIENT_POLICY_INACTIVE",
     )
 
 
@@ -1375,14 +1556,14 @@ def _invalid_rule_change(why: str) -> AdmissionResult:
 
 def _rule_change_precondition_error(request, tip_view: TipAdmissionView) -> Optional[str]:
     """Why the sender's current state cannot take this kind of change, if it cannot."""
+    from consensus import sender_policy
+
     sender = request.sender_pubkey
-    if request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY:
-        if not tip_view.clause_for(sender, tau_defs.USER_POLICY_STREAM_INDEX):
-            return "there is no registered o5 policy to revoke"
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_REVOKE_GUARD:
-        if not tip_view.clause_for(sender, tau_defs.RULE_CHANGE_GUARD_INDEX):
-            return "there is no registered rule-change guard to revoke"
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
+    state_error = sender_policy.rule_change_state_error(
+        tip_view.clause_for, sender, request.kind)
+    if state_error:
+        return state_error
+    if request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
         row = tip_view.get_offer(request.offer_id)
         if not isinstance(row, dict) or row.get("status") != STATUS_OFFERED:
             return "the offer is not open"
@@ -1432,7 +1613,7 @@ def validate_rule_change_request_payload(
 
     if request.kind == tau_defs.RULE_CHANGE_KIND_SET_POLICY:
         domain_error = _screen_clause_domains(request.body)
-    elif request.kind == tau_defs.RULE_CHANGE_KIND_SET_GUARD:
+    elif tau_defs.is_authority_set_kind(request.kind):
         domain_error = _screen_guard_domains(request.body)
     elif request.kind == tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER:
         domain_error = _screen_clause_domains(clause_body_v1(request.rule_text))
@@ -1442,6 +1623,14 @@ def validate_rule_change_request_payload(
         return _admission_from_domain_error(
             domain_error, prefix="rule_change_request rejected: "
         )
+
+    if request.kind in (
+        tau_defs.RULE_CHANGE_KIND_SET_POLICY,
+        tau_defs.RULE_CHANGE_KIND_ACCEPT_OFFER,
+    ):
+        inactive = _recipient_policy_inactive_refusal(tip_view, request.body)
+        if inactive is not None:
+            return inactive
 
     precondition = _rule_change_precondition_error(request, tip_view)
     if precondition:
@@ -1573,12 +1762,23 @@ def validate_retractable_transfer_payload(
                 code="DEADLINE_AFTER_RELEASE",
             )
 
+    from consensus import sender_policy
+
     return success({
         "retractable_id": retractable_id.hex(),
         "amount": park.amount,
         "recipient_pubkey": park.recipient_pubkey,
         "release_kind": park.kind,
         "release_at": park.release_at,
+        # The park's condition terms as the recipient gate will judge
+        # them (Bounty 03 parts 3-4): stream index -> fed value, every
+        # fact stream present, 0 for a term the park does not carry.
+        # Malformed terms already refused above, inside
+        # parse_retractable_transfer.
+        "condition_facts": {
+            str(idx): value
+            for idx, value in sender_policy.condition_facts(park.terms).items()
+        },
     })
 
 

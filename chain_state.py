@@ -1,7 +1,9 @@
+import copy
 import threading
 import json
 import logging
 import os
+from contextlib import contextmanager, ExitStack
 from typing import Dict, List, Optional
 import db
 import tau_manager
@@ -16,8 +18,9 @@ from consensus.lanes import TAU_EVALUATING_TX_TYPES
 from consensus.clause_registry import ClauseRegistry
 from consensus import faucet
 from consensus.fees import FeeRuleError
+from consensus.local_errors import is_local_apply_error
 from errors import DatabaseError
-from block import Block
+from block import Block, compute_tx_hash
 import hashlib
 from consensus.state import compute_state_hash as compute_rules_hash, compute_consensus_state_hash
 
@@ -74,6 +77,18 @@ logger = logging.getLogger(__name__)
 # restore/replay path: a producer holding it can block on `tau_ready`, so a
 # restart thread that needed the lock would close a real cycle.
 _chain_lock = threading.RLock()
+
+# Order: _chain_lock -> _admission_lock -> _balance_lock -> _sequence_lock.
+# A holder never takes _chain_lock, calls Tau or waits for the network, so
+# admission never waits for a block round or a sync batch.
+_admission_lock = threading.Lock()
+
+
+@contextmanager
+def admission_window():
+    """Guard committed publication and mempool insertion."""
+    with _admission_lock:
+        yield
 
 
 def chain_write_lock(timeout: float = -1):
@@ -144,6 +159,12 @@ _sequence_lock = threading.Lock()
 # In-memory sequence numbers table: maps address to sequence number
 _sequence_numbers = {}
 
+# The state of the last committed head while a rebuild replays the chain.
+# The replay starts the accounts, the lifecycle and the rules again at genesis.
+# Guarded by _sequence_lock.
+_committed_state: Optional["_CommittedState"] = None
+_rebuild_depth = 0
+
 # Block timestamp of each account's previous transfer, 0/absent = never sent
 # (issue #21). Guarded by _sequence_lock rather than a fourth lock: it is written
 # in the same commit paths, and adding another lock to the
@@ -159,7 +180,15 @@ _rules_lock = threading.Lock()
 _application_rules_state = ""
 _consensus_rules_state = ""
 _active_consensus_id = "tau_poa_v1"
-from consensus.governance import ConsensusLifecycleManager, ConsensusRuleUpdate, normalize_validator_set
+from consensus.governance import (
+    ConsensusLifecycleManager,
+    ConsensusRuleUpdate,
+    GovernanceActivationError,
+    SharedRuleLimits,
+    normalize_validator_set,
+    validate_shared_rule_limits,
+)
+from dataclasses import asdict
 _lifecycle_manager = ConsensusLifecycleManager()
 
 _canonical_head_hash = ""
@@ -496,6 +525,7 @@ _genesis_eligibility_mode: str = ""
 _genesis_fee_beneficiary: str = ""
 _genesis_faucet_amount: int = 0
 _genesis_approval_slots_active: bool = False
+_genesis_recipient_policy_active: bool = False
 # Genesis rule text, re-seeded on full rebuild so the replayed state hash
 # matches the mined chain (the reorg path replays only the new suffix, not
 # the genesis block, so its rules would otherwise be lost).
@@ -566,6 +596,42 @@ def _record_retractable_events(block, next_snapshot) -> None:
         logger.exception("could not record retractable events")
 
 
+def _shared_rule_budget_state(lm) -> dict:
+    return {
+        "limits": asdict(lm.shared_rule_limits),
+        "count": lm.shared_rule_count,
+        "nodes": lm.shared_rule_nodes,
+    }
+
+
+def _restore_shared_rule_budget(lm, missing) -> None:
+    """Reload the shared-rule limits and counters, ignoring malformed rows."""
+    raw = db.get_chain_state_value("shared_rule_limits", missing)
+    if raw != missing:
+        try:
+            limits = json.loads(raw)
+            err = validate_shared_rule_limits(limits)
+            if err:
+                raise ValueError(err)
+            lm.shared_rule_limits = SharedRuleLimits(**limits)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed shared_rule_limits chain_state entry %r", raw)
+    for key, attr in (
+        ("shared_rule_count", "shared_rule_count"),
+        ("shared_rule_nodes", "shared_rule_nodes"),
+    ):
+        raw = db.get_chain_state_value(key, missing)
+        if raw == missing:
+            continue
+        try:
+            value = int(raw)
+            if value < 0:
+                raise ValueError(raw)
+            setattr(lm, attr, value)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring malformed %s chain_state entry %r", key, raw)
+
+
 def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
     """The canonical rows for a block, computed from its SNAPSHOT.
 
@@ -604,9 +670,11 @@ def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
         rule_offers=lm.rule_offers.snapshot_offers(),
         rule_clauses=lm.rule_offers.clause_plan(),
         max_rule_txs_per_block=lm.max_rule_txs_per_block,
+        shared_rule_budget=_shared_rule_budget_state(lm),
         approval_requests=lm.approval_requests.snapshot_requests(),
         rule_change_requests=lm.approval_requests.snapshot_rule_change_requests(),
         approval_slots_active=lm.approval_slots_active,
+        recipient_policy_active=lm.recipient_policy_active,
         retractable_transfers=_retractable_state(lm),
         eligibility_mode=lm.eligibility_mode,
         fee_beneficiary=lm.fee_beneficiary,
@@ -637,6 +705,24 @@ def _swap_in_memory_state(next_snapshot, block) -> None:
 
         _tau_engine_state_hash = next_snapshot.state_hash
         _canonical_head_hash = block.block_hash
+
+
+def _sweep_settled_block(block) -> Optional[Exception]:
+    """Evict the rows that `block` settles. Returns the error: the caller
+    raises it after the evaluator change. Call inside `admission_window`."""
+    try:
+        _evict_settled_from_mempool(
+            compute_tx_hash(tx) for tx in (block.transactions or []) if isinstance(tx, dict))
+    except Exception as exc:
+        return exc
+    return None
+
+
+def _publish_block_state(next_snapshot, block) -> Optional[Exception]:
+    """Publish accounts and remove settled rows before admission can insert."""
+    with admission_window():
+        _swap_in_memory_state(next_snapshot, block)
+        return _sweep_settled_block(block)
 
 
 def _sync_inprocess_consensus(prepared) -> None:
@@ -753,12 +839,22 @@ def _process_new_block_locked(block: Block) -> bool:
 
             proof_ok = getattr(block, "verify_consensus_proof", lambda: True)()
             try:
-                if active_view is not None:
-                    verify_ok = engine.verify_block_header(active_view, block, {"proof_ok": proof_ok})
-                else:
+                try:
+                    if active_view is not None:
+                        verify_ok = engine.verify_block_header(active_view, block, {"proof_ok": proof_ok})
+                    else:
+                        verify_ok = engine.verify_block_header(block)
+                except TypeError:
                     verify_ok = engine.verify_block_header(block)
-            except TypeError:
-                verify_ok = engine.verify_block_header(block)
+            except Exception as exc:
+                if not is_local_apply_error(exc):
+                    raise
+                logger.error(
+                    "[BLOCKCHAIN] Block #%s: the header check stopped on a node-local "
+                    "error (%s: %s); not accepted now",
+                    block.header.block_number, type(exc).__name__, exc,
+                )
+                return False
 
             if not verify_ok:
                 logger.error(f"[BLOCKCHAIN] Block #{block.header.block_number} failed network verification.")
@@ -882,7 +978,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     )
                     return False
                 try:
-                    with tau_proposal.boundary(_proposal, label="process_new_block"):
+                    with tau_proposal.boundary(_proposal, label="process_new_block"), \
+                            tau_manager.reexec_on_width_overflow():
                         apply_result = engine.apply_block(
                             active_view, block, parent_snapshot,
                             session=_proposal.session, proposal=_proposal,
@@ -905,10 +1002,17 @@ def _process_new_block_locked(block: Block) -> bool:
                     )
                     _dispose_quietly(_proposal)
                     return False
-                except ValueError as exc:
+                except GovernanceActivationError as exc:
                     logger.error(
                         "[BLOCKCHAIN] Governance activation failed for block #%s: %s",
                         block.header.block_number, exc,
+                    )
+                    _dispose_quietly(_proposal)
+                    return False
+                except ValueError as exc:
+                    logger.error(
+                        "[BLOCKCHAIN] Block #%s refused: %s: %s",
+                        block.header.block_number, type(exc).__name__, exc,
                     )
                     _dispose_quietly(_proposal)
                     return False
@@ -945,12 +1049,27 @@ def _process_new_block_locked(block: Block) -> bool:
                             block.header.block_number, exc,
                         )
                         return False
-                    except ValueError as exc:
-                        # e.g. a governance activation that would empty the validator set:
+                    except GovernanceActivationError as exc:
+                        # e.g. a delta that would empty the validator set:
                         # reject the block instead of crashing ingestion.
                         logger.error(
                             "[BLOCKCHAIN] Governance activation failed for block #%s: %s",
                             block.header.block_number, exc,
+                        )
+                        return False
+                    except ValueError as exc:
+                        logger.error(
+                            "[BLOCKCHAIN] Block #%s refused: %s: %s",
+                            block.header.block_number, type(exc).__name__, exc,
+                        )
+                        return False
+                    except Exception as exc:
+                        if not is_local_apply_error(exc):
+                            raise
+                        logger.error(
+                            "[BLOCKCHAIN] could not evaluate block #%s: node-local "
+                            "error (%s: %s); not accepted now",
+                            block.header.block_number, type(exc).__name__, exc,
                         )
                         return False
                     next_snapshot = apply_result.next_snapshot
@@ -1037,7 +1156,7 @@ def _process_new_block_locked(block: Block) -> bool:
                     return False
 
                 if _commit_outcome.get("committed"):
-                    _swap_in_memory_state(next_snapshot, block)
+                    _sweep_error = _publish_block_state(next_snapshot, block)
                     # The previous evaluator is obsolete the instant persistence
                     # succeeds, so it goes out of service BEFORE promotion can
                     # fail. Otherwise a failed promotion leaves the node serving a
@@ -1063,6 +1182,8 @@ def _process_new_block_locked(block: Block) -> bool:
                     # before this block. Best effort; never raises.
                     tau_admission.committed()
                 else:
+                    with admission_window():
+                        _sweep_error = _sweep_settled_block(block)
                     logger.info(
                         "[BLOCKCHAIN] block #%s was already committed (%s)",
                         block.header.block_number, _prepared.execution_id[:12],
@@ -1085,7 +1206,7 @@ def _process_new_block_locked(block: Block) -> bool:
                         "persisted: %s", block.header.block_number, exc,
                     )
                     return False
-                _swap_in_memory_state(next_snapshot, block)
+                _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
 
@@ -1096,7 +1217,8 @@ def _process_new_block_locked(block: Block) -> bool:
             if _consensus_rules_state != _cons_rules_before:
                 reload_consensus_interpreter_from_state(source_prefix="activation")
 
-            # Optional: mempool eviction triggers could be mapped here using `apply_result.mempool_hints`
+            if _sweep_error is not None:
+                raise _sweep_error
             return True
         else:
             # Reorg or Orphan Path (delegates to legacy ingest and rebuild)
@@ -1117,8 +1239,15 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
     Rebuilds or updates the chain state by replaying transactions from the database.
     If start_block is 0, it clears existing state.
     """
-    
-    
+    with ExitStack() as publication:
+        with _committed_state_held():
+            try:
+                return _replay_chain(start_block, path_hashes)
+            finally:
+                publication.enter_context(admission_window())
+
+
+def _replay_chain(start_block, path_hashes):
     print(f"[INFO][chain_state] Starting blockchain state reconstruction from block {start_block}...")
     global _canonical_head_hash, _tau_engine_state_hash, _application_rules_state, _consensus_rules_state
     global _active_consensus_id, _lifecycle_manager
@@ -1161,6 +1290,8 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
             _lifecycle_manager.faucet_amount = _genesis_faucet_amount
             if _genesis_approval_slots_active:
                 _lifecycle_manager.activate_approval_slots()
+            if _genesis_recipient_policy_active:
+                _lifecycle_manager.activate_recipient_policy()
             _lifecycle_manager.recompute_approval_threshold()
             _tau_engine_state_hash = ""
             _canonical_head_hash = ''
@@ -1292,24 +1423,32 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
             # proof_ok skips the signature re-check: ingest and process_new_block verified it before the row was stored.
             # o6/o7 still run.
             # Under worker-backed authority they run on the advisory evaluator, so a down interpreter is no reason to skip.
-            if _enabled:
-                if block_number == 0:
-                    # Genesis carries no consensus proof; it is anchored by identity.
-                    if block.block_hash != db.get_genesis_hash():
-                        print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
-                        return RebuildResult(ok=False, stopped_at_block=0,
-                                             reason="block 0 does not match the genesis hash")
-                elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
-                    print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
-                    return RebuildResult(ok=False, stopped_at_block=block_number,
-                                         reason="header verification failed")
-            elif tau_manager.tau_ready.is_set():
-                if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
-                    print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
-                    return RebuildResult(ok=False, stopped_at_block=block_number,
-                                         reason="header verification failed")
-            else:
-                print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+            try:
+                if _enabled:
+                    if block_number == 0:
+                        # Genesis has no proof. Its identity anchors it.
+                        if block.block_hash != db.get_genesis_hash():
+                            print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                            return RebuildResult(ok=False, stopped_at_block=0,
+                                                 reason="block 0 does not match the genesis hash")
+                    elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                        print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
+                        return RebuildResult(ok=False, stopped_at_block=block_number,
+                                             reason="header verification failed")
+                elif tau_manager.tau_ready.is_set():
+                    if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                        print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
+                        return RebuildResult(ok=False, stopped_at_block=block_number,
+                                             reason="header verification failed")
+                else:
+                    print(f"[WARN][chain_state] Tau unavailable during rebuild; skipping header verification for block #{block_number}.")
+            except Exception as exc:
+                if not is_local_apply_error(exc):
+                    raise
+                reason = (f"header check stopped by a node-local error: "
+                          f"{type(exc).__name__}: {exc}")
+                print(f"[ERROR][chain_state] Block #{block_number}: {reason}. Aborting rebuild!")
+                return RebuildResult(ok=False, stopped_at_block=block_number, reason=reason)
             
             # 4. Execute Core Block Application Natively
             _proposal = None
@@ -1325,7 +1464,8 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
                     with tau_proposal.boundary(label=_label):
                         _proposal = _owner.build_proposal(
                             candidate_rules=_candidates, label=_label)
-                    with tau_proposal.boundary(_proposal, label="rebuild"):
+                    with tau_proposal.boundary(_proposal, label="rebuild"), \
+                            tau_manager.reexec_on_width_overflow():
                         apply_result = engine.apply_block(
                             active_view, block, parent_snapshot, replay_mode=True,
                             session=_proposal.session, proposal=_proposal,
@@ -1505,6 +1645,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     global _genesis_accounts_state, _genesis_active_validators, _genesis_vote_quorum
     global _genesis_eligibility_mode, _genesis_fee_beneficiary, _genesis_faucet_amount
     global _genesis_approval_slots_active
+    global _genesis_recipient_policy_active
     global _genesis_application_rules, _genesis_consensus_rules
     _genesis_accounts_state = {
         k: int(v) for k, v in genesis_data.get("accounts_state", {}).items()
@@ -1523,6 +1664,9 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
     _genesis_faucet_amount = _faucet
     _genesis_approval_slots_active = (
         (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("approval_slots_active") is True
+    )
+    _genesis_recipient_policy_active = (
+        (_gmeta.get("mechanism_specific_metadata", {}) or {}).get("recipient_policy_active") is True
     )
     _genesis_application_rules = genesis_data.get("application_rules", "")
     _genesis_consensus_rules = genesis_data.get("consensus_rules", "")
@@ -1544,7 +1688,7 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
         db.add_block(genesis_block)
         
         # Load memory state
-        with _balance_lock, _sequence_lock, _rules_lock:
+        with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
             _balances.clear()
             _balances.update(genesis_data["accounts_state"])
             _sequence_numbers.clear()
@@ -1585,6 +1729,16 @@ def load_genesis(genesis_json_path: str, authority: bool = False):
                 except Exception:
                     logger.warning(
                         "could not persist approval_slots_active from genesis",
+                        exc_info=True)
+            # Same for recipient controls (scripts/gen_genesis.py
+            # --recipient-policy-active). One-way, so this only turns it on.
+            if _genesis_recipient_policy_active:
+                _lifecycle_manager.activate_recipient_policy()
+                try:
+                    db.set_chain_state_value("recipient_policy_active", "1")
+                except Exception:
+                    logger.warning(
+                        "could not persist recipient_policy_active from genesis",
                         exc_info=True)
             _lifecycle_manager.recompute_approval_threshold()
 
@@ -1674,18 +1828,9 @@ def get_balance(address_hex: str) -> int:
             _balances, _sequence_numbers, address_hex, faucet.amount(_lifecycle_manager)
         )
 
-def get_balance_view(address_hex: str) -> tuple:
-    """(spendable balance, faucet_pending), read under one lock."""
-    with _balance_lock, _sequence_lock:
-        grant = faucet.amount(_lifecycle_manager)
-        return (
-            faucet.spendable(_balances, _sequence_numbers, address_hex, grant),
-            faucet.faucet_pending(_balances, _sequence_numbers, address_hex, grant),
-        )
-
-def get_committed_balance(address: str) -> int:
-    """Raw committed balance lookup (no auto-faucet shim). Used for advisory
-    eligibility dry-runs; consensus verification reads parent-snapshot balances
+def get_live_stake_balance(address: str) -> int:
+    """Raw balance of the live map (no auto-faucet shim), for the advisory stake of
+    eligibility dry-runs. Consensus verification reads parent-snapshot balances
     instead."""
     with _balance_lock:
         return int(_balances.get(address, 0))
@@ -1720,8 +1865,6 @@ def update_balances_after_transfer(from_address_hex: str, to_address_hex: str, a
         return True
 
 
-from contextlib import contextmanager
-
 @contextmanager
 def get_all_state_locks():
     """
@@ -1737,6 +1880,104 @@ def get_sequence_number(address_hex: str) -> int:
     """Returns the current sequence number for the given address (defaults to 0)."""
     with _sequence_lock:
         return _sequence_numbers.get(address_hex, 0)
+
+
+@dataclass(frozen=True)
+class _CommittedState:
+    balances: dict
+    sequences: dict
+    lifecycle: ConsensusLifecycleManager
+    application_rules: str
+    consensus_rules: str
+    active_consensus_id: str
+
+
+def committed_view() -> _CommittedState:
+    """The state of the last committed head, also while a rebuild runs.
+
+    Call under _balance_lock, _sequence_lock and _rules_lock. Read it, never change it."""
+    if _committed_state is not None:
+        return _committed_state
+    return _CommittedState(
+        _balances, _sequence_numbers, _lifecycle_manager,
+        _application_rules_state, _consensus_rules_state, _active_consensus_id,
+    )
+
+
+def get_committed_sequence_number(address_hex: str) -> int:
+    """The sequence number of the last committed head, also while a rebuild runs."""
+    with _sequence_lock:
+        held = _committed_state
+        sequences = held.sequences if held is not None else _sequence_numbers
+        return sequences.get(address_hex, 0)
+
+
+def get_committed_lifecycle_manager() -> ConsensusLifecycleManager:
+    """The lifecycle manager of the last committed head, also while a rebuild runs. Read only."""
+    with _sequence_lock:
+        held = _committed_state
+        return held.lifecycle if held is not None else _lifecycle_manager
+
+
+def get_committed_application_rules_state() -> str:
+    """The application rules of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        return held.application_rules if held is not None else _application_rules_state
+
+
+def get_committed_consensus_rules_state() -> str:
+    """The consensus rules of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        return held.consensus_rules if held is not None else _consensus_rules_state
+
+
+def get_committed_rules_state() -> str:
+    """get_rules_state of the last committed head, also while a rebuild runs."""
+    with _sequence_lock, _rules_lock:
+        held = _committed_state
+        if held is not None:
+            return _restoreable_spec(held.application_rules, held.consensus_rules)
+        return _restoreable_spec(_application_rules_state, _consensus_rules_state)
+
+
+def get_committed_balance_view(address_hex: str) -> tuple:
+    """(spendable balance, faucet_pending) of the last committed head, also while a rebuild runs."""
+    with _balance_lock, _sequence_lock, _rules_lock:
+        view = committed_view()
+        grant = faucet.amount(view.lifecycle)
+        return (
+            faucet.spendable(view.balances, view.sequences, address_hex, grant),
+            faucet.faucet_pending(view.balances, view.sequences, address_hex, grant),
+        )
+
+
+def get_committed_spendable_balance(address_hex: str) -> int:
+    """The spendable balance of the last committed head, a pending faucet grant included."""
+    return get_committed_balance_view(address_hex)[0]
+
+
+@contextmanager
+def _committed_state_held():
+    """Keep the committed state for admission and RPC reads while a rebuild rewrites it."""
+    global _committed_state, _rebuild_depth
+    with _balance_lock, _sequence_lock, _rules_lock:
+        if _rebuild_depth == 0:
+            # A copy: a legacy governance tick changes the live manager.
+            _committed_state = _CommittedState(
+                dict(_balances), dict(_sequence_numbers), copy.deepcopy(_lifecycle_manager),
+                _application_rules_state, _consensus_rules_state, _active_consensus_id,
+            )
+        _rebuild_depth += 1
+    try:
+        yield
+    finally:
+        with _sequence_lock:
+            _rebuild_depth -= 1
+            if _rebuild_depth == 0:
+                _committed_state = None
+
 
 def increment_sequence_number(address_hex: str):
     """Increments the sequence number for the given address."""
@@ -1813,28 +2054,18 @@ def _load_tau_bootstrap_spec() -> str:
         return ""
 
 
-def get_tau_restore_state() -> str:
+def _restoreable_spec(application_rules: str, consensus_rules: str) -> str:
     """
     Returns a Tau-native restoreable spec. The application rules natively encode the
     entire spec (due to u state retention). No concatenation needed.
     """
-    with _rules_lock:
-        app = (_application_rules_state or "").strip()
-        cons = (_consensus_rules_state or "").strip()
-
-    return app if app else cons
+    app = (application_rules or "").strip()
+    return app if app else (consensus_rules or "").strip()
 
 
 def get_rules_state() -> str:
-    """
-    Returns a Tau-native restoreable spec. The application rules natively encode the
-    entire spec (due to u state retention). No concatenation needed.
-    """
     with _rules_lock:
-        app = (_application_rules_state or "").strip()
-        cons = (_consensus_rules_state or "").strip()
-
-    return app if app else cons
+        return _restoreable_spec(_application_rules_state, _consensus_rules_state)
 
 
 def get_persisted_full_tau_spec() -> str:
@@ -2224,6 +2455,7 @@ def _restore_rule_change_requests(lm) -> None:
             voted=_index_map(row.get("voted_json")),
             declined=_slot_set(row.get("declined_json")),
             ready=bool(row.get("ready")),
+            failure_reason=row.get("failure_reason") or "",
         )
     lm.approval_requests.rule_change_requests = entries
 
@@ -2290,7 +2522,7 @@ def load_state_from_db() -> bool:
     if not balances and not last_processed_block_hash:
         return False
         
-    with _balance_lock, _sequence_lock, _rules_lock:
+    with admission_window(), _balance_lock, _sequence_lock, _rules_lock:
         _balances.clear()
         _sequence_numbers.clear()
         _balances.update(balances)
@@ -2363,6 +2595,7 @@ def load_state_from_db() -> bool:
                     "Ignoring malformed max_rule_txs_per_block chain_state entry %r",
                     persisted_budget,
                 )
+        _restore_shared_rule_budget(_lifecycle_manager, _MISSING)
         _lifecycle_manager.recompute_approval_threshold()
 
         # Rehydrate rule sharing. Both structures are bound into
@@ -2387,6 +2620,21 @@ def load_state_from_db() -> bool:
                 except Exception:
                     logger.warning(
                         "could not persist approval_slots_active from genesis",
+                        exc_info=True)
+
+        # Recipient controls: the same one-way rehydration, for the same
+        # reason — a restarted node must not briefly un-reserve i17/i16.
+        persisted_recipient = db.get_chain_state_value("recipient_policy_active", _MISSING)
+        if _genesis_recipient_policy_active or (
+            persisted_recipient is not _MISSING and str(persisted_recipient) == "1"
+        ):
+            _lifecycle_manager.activate_recipient_policy()
+            if str(persisted_recipient) != "1":
+                try:
+                    db.set_chain_state_value("recipient_policy_active", "1")
+                except Exception:
+                    logger.warning(
+                        "could not persist recipient_policy_active from genesis",
                         exc_info=True)
 
         for p in pending_updates:
@@ -2434,11 +2682,13 @@ def commit_state_to_db(block_hash: str, block_number: int):
         rule_offers_list = _lifecycle_manager.rule_offers.snapshot_offers()
         rule_clauses_list = _lifecycle_manager.rule_offers.clause_plan()
         max_rule_txs_snapshot = _lifecycle_manager.max_rule_txs_per_block
+        shared_rule_budget_snapshot = _shared_rule_budget_state(_lifecycle_manager)
         approval_requests_list = _lifecycle_manager.approval_requests.snapshot_requests()
         rule_change_requests_list = (
             _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
         )
         approval_slots_active_snapshot = _lifecycle_manager.approval_slots_active
+        recipient_policy_active_snapshot = _lifecycle_manager.recipient_policy_active
         retractable_snapshot = _retractable_state(_lifecycle_manager)
 
     db.save_canonical_state_atomically(
@@ -2454,9 +2704,11 @@ def commit_state_to_db(block_hash: str, block_number: int):
         rule_offers=rule_offers_list,
         rule_clauses=rule_clauses_list,
         max_rule_txs_per_block=max_rule_txs_snapshot,
+        shared_rule_budget=shared_rule_budget_snapshot,
         approval_requests=approval_requests_list,
         rule_change_requests=rule_change_requests_list,
         approval_slots_active=approval_slots_active_snapshot,
+        recipient_policy_active=recipient_policy_active_snapshot,
         retractable_transfers=retractable_snapshot,
     )
 
@@ -2683,7 +2935,19 @@ def ingest_block(block: Block) -> IngestResult:
     # the parent-state stake input do NOT run here. This pre-filter only checks
     # the Tau o6 verdict; canonical acceptance re-verifies with full parent
     # state via process_new_block / the rebuild path.
-    if not engine.verify_block_header(block):
+    try:
+        header_ok = engine.verify_block_header(block)
+    except Exception as exc:
+        if not is_local_apply_error(exc):
+            raise
+        # No verdict: process_new_block checks the header again later.
+        logger.error(
+            "[chain_state] Block #%s %s...: the header pre-check stopped on a "
+            "node-local error (%s: %s); the block is kept for a later check.",
+            block.header.block_number, block.block_hash[:16], type(exc).__name__, exc,
+        )
+        header_ok = True
+    if not header_ok:
         return IngestResult('invalid', "Block verification failed")
     
     existing = db.get_block_by_hash(block.block_hash)
@@ -2759,9 +3023,8 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
     head reached `new_head_hash`.
     """
     import db
-    from block import Block, compute_tx_hash
 
-    applied = []
+    applied = 0
     for block_hash in new_suffix:
         data = db.get_block_by_hash(block_hash)
         try:
@@ -2775,12 +3038,18 @@ def _extend_through_commit_protocol(new_suffix, new_head_hash: str) -> bool:
                 "not commit", new_head_hash[:16], block_hash[:16],
             )
             break
-        applied.append(data)
-    included = [compute_tx_hash(tx) for data in applied
-                for tx in (data.get("transactions") or []) if isinstance(tx, dict)]
-    if included:
-        db.remove_mempool_by_hashes(included)
-    return len(applied) == len(new_suffix)
+        applied += 1
+    return applied == len(new_suffix)
+
+
+def _evict_settled_from_mempool(tx_hashes) -> None:
+    """Remove the mempool rows that the applied chain settles: the transactions
+    it holds, and each row whose sequence number its sender already used."""
+    import db
+    db.remove_mempool_by_hashes(list(tx_hashes))
+    with _sequence_lock:
+        sequences = dict(_sequence_numbers)
+    db.remove_mempool_stale_sequences(sequences)
 
 
 def _restore_prior_head(old_path, old_head_hash) -> None:
@@ -2884,6 +3153,36 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
     new_path = shared + new_suffix
     old_path = shared + old_suffix
 
+    # The hold also covers the restore of the prior head after an abort.
+    with ExitStack() as publication:
+        with _committed_state_held():
+            try:
+                committed = _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash)
+            finally:
+                # Hold the window through publication and eviction.
+                publication.enter_context(admission_window())
+        if not committed:
+            return False
+
+        _evict_settled_from_mempool(new_txs)
+
+    # Phase 5: Mempool Restore
+    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
+    if orphaned:
+        try:
+            from commands import sendtx
+            sendtx.readmit_orphaned_transactions(orphaned)
+        except Exception as e:
+            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
+
+    return True
+
+
+def _rebuild_and_commit(new_head_hash, new_path, old_path, old_head_hash) -> bool:
+    """Replay `new_path` and save it as the canonical state (phases 3 and 4 of
+    `reorg_to`). Returns False after an abort that restored the prior head."""
+    import db
+
     rebuild = _rebuild_state_from_blockchain_internal(0, path_hashes=new_path)
 
     # Phase 3b: Abort guard (Bug B). If the replay failed, the in-memory state
@@ -2949,11 +3248,13 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
                 rule_offers=rule_offers_list,
                 rule_clauses=rule_clauses_list,
                 max_rule_txs_per_block=_lifecycle_manager.max_rule_txs_per_block,
+                shared_rule_budget=_shared_rule_budget_state(_lifecycle_manager),
                 approval_requests=_lifecycle_manager.approval_requests.snapshot_requests(),
                 rule_change_requests=(
                     _lifecycle_manager.approval_requests.snapshot_rule_change_requests()
                 ),
                 approval_slots_active=_lifecycle_manager.approval_slots_active,
+                recipient_policy_active=_lifecycle_manager.recipient_policy_active,
                 retractable_transfers=_retractable_state(_lifecycle_manager),
             )
     except Exception as exc:
@@ -2964,18 +3265,5 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
         )
         _restore_prior_head(old_path, old_head_hash)
         return False
-
-    # Phase 5: Mempool Restore
-    if new_txs:
-        db.remove_mempool_by_hashes(list(new_txs))
-
-    orphaned = [tx for tx_id, tx in old_txs.items() if tx_id not in new_txs]
-    if orphaned:
-        try:
-            from commands import sendtx
-            sendtx.readmit_orphaned_transactions(orphaned)
-        except Exception as e:
-            logger.error(f"[chain_state] Failed to restore orphaned txs to mempool: {e}")
-
     return True
 

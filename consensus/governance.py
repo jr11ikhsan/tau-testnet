@@ -2,8 +2,10 @@ from typing import Any, Dict, List, Optional, Iterable, Union
 import copy
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
+import tau_defs
+from consensus.rule_fragment import MAX_WIDTH
 from consensus.serialization import compute_update_id
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
@@ -11,6 +13,7 @@ from consensus.retractable import RetractableBook
 logger = logging.getLogger(__name__)
 from consensus.approvals import (
     ApprovalRequestLifecycleManager,
+    audit_recipient_stream_collisions,
     audit_stream_collisions,
 )
 
@@ -92,7 +95,9 @@ HOST_CONTRACT_PATCH_KEYS = frozenset({
     "eligibility_mode",
     "fee_beneficiary",
     "max_rule_txs_per_block",
+    "shared_rule_limits",
     "approval_slots_active",
+    "recipient_policy_active",
 })
 
 
@@ -106,6 +111,31 @@ def validate_approval_slots_active(value: Any) -> Optional[str]:
     """
     if value is not True:
         return "must be true; approval slots cannot be deactivated once active"
+    return None
+
+
+def validate_recipient_policy_active(value: Any) -> Optional[str]:
+    """Recipient-control activation is a ONE-WAY switch to True.
+
+    Turning it back off would un-reserve i17/i16 while registered clauses
+    read them as the host-forced hold/context streams: a sender could then
+    supply both values and forge the recipient gate's own inputs. So only
+    `True` is a legal patch value, exactly as for the approval slots.
+
+    Activation is also refused while the i16 cooldown feed is live: i16
+    carries the recipient context tag, and the two feeds are mutually
+    exclusive (see the stream notes in tau_defs.py). The flag is a code
+    constant, so this refusal is identical on every node — admission
+    rejects the patch here, and block apply raises on the same string.
+    """
+    if value is not True:
+        return "must be true; recipient controls cannot be deactivated once active"
+    if getattr(tau_defs, "COOLDOWN_STREAM_ACTIVE", False):
+        return (
+            "cannot activate while the i16 cooldown feed is live "
+            "(COOLDOWN_STREAM_ACTIVE): i16 is the recipient context "
+            "stream, and the two feeds are mutually exclusive"
+        )
     return None
 
 
@@ -187,6 +217,61 @@ def validate_max_rule_txs_per_block(value: Any) -> Optional[str]:
     return None
 
 
+INT_LIMIT_MAX = 2**31 - 1
+
+
+class GovernanceActivationError(ValueError):
+    """A scheduled update whose host contract patch cannot be applied at its height."""
+
+
+@dataclass(frozen=True)
+class SharedRuleLimits:
+    """Resource limits on the op-0 rules that accumulate in the shared spec."""
+
+    occurrences: int = 10
+    total_nodes: int = 80
+    rule_nodes: int = 32
+    rule_depth: int = 8
+    rule_bytes: int = 1024
+    width: int = MAX_WIDTH
+
+
+DEFAULT_SHARED_RULE_LIMITS = SharedRuleLimits()
+
+_SHARED_RULE_LIMIT_BOUNDS = {
+    "occurrences": (0, INT_LIMIT_MAX),
+    "total_nodes": (0, INT_LIMIT_MAX),
+    "rule_nodes": (1, INT_LIMIT_MAX),
+    "rule_depth": (1, INT_LIMIT_MAX),
+    "rule_bytes": (1, INT_LIMIT_MAX),
+    "width": (1, MAX_WIDTH),
+}
+
+
+def validate_shared_rule_limits(value: Any) -> Optional[str]:
+    """Return an error string if `value` is not a full, in-range limits object."""
+    if not isinstance(value, dict):
+        return "must be an object"
+    keys = set(value)
+    expected = set(_SHARED_RULE_LIMIT_BOUNDS)
+    if keys != expected:
+        missing = sorted(expected - keys)
+        extra = sorted(str(k) for k in keys - expected)
+        parts = []
+        if missing:
+            parts.append(f"missing {', '.join(missing)}")
+        if extra:
+            parts.append(f"unknown {', '.join(extra)}")
+        return "must carry exactly " + ", ".join(sorted(expected)) + " (" + "; ".join(parts) + ")"
+    for name, (low, high) in _SHARED_RULE_LIMIT_BOUNDS.items():
+        item = value[name]
+        if isinstance(item, bool) or not isinstance(item, int):
+            return f"{name} must be an integer"
+        if not low <= item <= high:
+            return f"{name} must be between {low} and {high}"
+    return None
+
+
 def build_mechanism_metadata(
     vote_quorum: str,
     eligibility_mode: str = DEFAULT_ELIGIBILITY_MODE,
@@ -198,6 +283,10 @@ def build_mechanism_metadata(
     approval_slots_active: bool = False,
     retractable_transfers_root: Optional[str] = None,
     faucet_amount: int = 0,
+    recipient_policy_active: bool = False,
+    shared_rule_limits: SharedRuleLimits = DEFAULT_SHARED_RULE_LIMITS,
+    shared_rule_count: int = 0,
+    shared_rule_nodes: int = 0,
 ) -> dict:
     """The `mechanism_specific_metadata` dict bound into the consensus meta hash.
 
@@ -234,6 +323,11 @@ def build_mechanism_metadata(
     # unaffected.
     if approval_slots_active:
         mech["approval_slots_active"] = True
+    # Recipient controls: same non-default gate, same reasoning — emitted
+    # only once activated, so a chain that never turns the feature on hashes
+    # exactly as it did before the field existed.
+    if recipient_policy_active:
+        mech["recipient_policy_active"] = True
     if approval_requests_root:
         mech["approval_requests_root"] = approval_requests_root
     if faucet_amount:
@@ -243,6 +337,11 @@ def build_mechanism_metadata(
     if retractable_transfers_root is None:
         retractable_transfers_root = RetractableBook().root().hex()
     mech["retractable_transfers_root"] = retractable_transfers_root
+    # Always present: the budget has no activation gate, so the limits and the
+    # usage counters are part of every chain's hash from genesis.
+    mech["shared_rule_limits"] = asdict(shared_rule_limits)
+    mech["shared_rule_count"] = shared_rule_count
+    mech["shared_rule_nodes"] = shared_rule_nodes
     return mech
 
 
@@ -447,6 +546,10 @@ class ConsensusLifecycleManager:
         # interpreter rebuilds a validator must pay to verify one block.
         # Governance-patchable; bound into the meta hash only when non-default.
         self.max_rule_txs_per_block: int = DEFAULT_MAX_RULE_TXS_PER_BLOCK
+        # Budget on accumulated op-0 rules; the counters only ever grow.
+        self.shared_rule_limits: SharedRuleLimits = DEFAULT_SHARED_RULE_LIMITS
+        self.shared_rule_count: int = 0
+        self.shared_rule_nodes: int = 0
 
         # Co-signature approvals. A FIELD for the same reason rule_offers is.
         self.approval_requests = ApprovalRequestLifecycleManager()
@@ -457,6 +560,11 @@ class ConsensusLifecycleManager:
         # rollback, reorg and competing branches. Read from the PARENT snapshot,
         # so an activation recorded in block H governs H+1 onward.
         self.approval_slots_active: bool = False
+        # Recipient controls (issues #47/#76). A FIELD for the same reason,
+        # a one-way flag for the same reason: held in consensus state, read
+        # from the parent snapshot, so an activation recorded in block H
+        # governs H+1 onward.
+        self.recipient_policy_active: bool = False
         # Pinned by genesis for the life of the network: no patch sets it.
         # Bound into the meta hash only when non-zero.
         self.faucet_amount: int = 0
@@ -546,6 +654,10 @@ class ConsensusLifecycleManager:
             approval_slots_active=self.approval_slots_active,
             retractable_transfers_root=self.retractable_transfers.root().hex(),
             faucet_amount=self.faucet_amount,
+            recipient_policy_active=self.recipient_policy_active,
+            shared_rule_limits=self.shared_rule_limits,
+            shared_rule_count=self.shared_rule_count,
+            shared_rule_nodes=self.shared_rule_nodes,
         )
         return compute_consensus_meta_hash(
             host_contract={},
@@ -629,6 +741,13 @@ class ConsensusLifecycleManager:
                 raise ValueError(f"max_rule_txs_per_block: {err}")
             self.max_rule_txs_per_block = int(budget)
 
+        if "shared_rule_limits" in patch:
+            limits = patch["shared_rule_limits"]
+            err = validate_shared_rule_limits(limits)
+            if err:
+                raise ValueError(f"shared_rule_limits: {err}")
+            self.shared_rule_limits = SharedRuleLimits(**limits)
+
         if "approval_slots_active" in patch:
             # Same "only consensus-binding validation" reasoning as
             # fee_beneficiary above: _check_host_contract_patch runs at mempool
@@ -657,6 +776,27 @@ class ConsensusLifecycleManager:
                 )
             else:
                 self.activate_approval_slots()
+
+        if "recipient_policy_active" in patch:
+            # Same two-phase activation as the approval slots, for the same
+            # reason: an in-force rule already reading i17/i16 with a meaning
+            # of its own would silently change meaning the moment the gate
+            # starts forcing those streams. Raising would freeze the chain,
+            # so a collision leaves the flag False and the chain running.
+            err = validate_recipient_policy_active(patch["recipient_policy_active"])
+            if err:
+                raise ValueError(f"recipient_policy_active: {err}")
+
+            corpus = effective_spec_texts() if callable(effective_spec_texts) else effective_spec_texts
+            findings = audit_recipient_stream_collisions(corpus or ())
+            if findings:
+                logger.error(
+                    "recipient_policy_active activation REFUSED at this height; "
+                    "the effective spec already collides: %s",
+                    "; ".join(findings),
+                )
+            else:
+                self.activate_recipient_policy()
         self.recompute_approval_threshold()
 
     def activate_approval_slots(self) -> None:
@@ -667,6 +807,26 @@ class ConsensusLifecycleManager:
         depend on them, letting a sender write their own approval slots.
         """
         self.approval_slots_active = True
+
+    def activate_recipient_policy(self) -> None:
+        """Turn recipient controls on. Idempotent, and there is no way back.
+
+        Deactivation is unrepresentable on purpose: it would un-reserve
+        i17/i16 while registered clauses read them as the host-forced
+        hold/context streams, letting a sender supply both values and forge
+        the recipient gate's own inputs.
+        """
+        if getattr(tau_defs, "COOLDOWN_STREAM_ACTIVE", False):
+            # Backstop behind validate_recipient_policy_active: replay,
+            # restore and genesis paths reach this method without the
+            # patch validator, and no path may ever switch the gate on
+            # while the cooldown feed owns i16.
+            raise ValueError(
+                "recipient controls cannot activate while the i16 "
+                "cooldown feed is live (COOLDOWN_STREAM_ACTIVE): i16 is "
+                "the recipient context stream"
+            )
+        self.recipient_policy_active = True
 
     def knows_update(self, update_id: bytes) -> bool:
         """Check if an update is currently known in any state."""
@@ -752,6 +912,16 @@ class ConsensusLifecycleManager:
         Returns True if the vote contributed to the tally, False if duplicate no-op or invalid state.
         """
         uid = vote.update_id
+
+        # v1 has no decline semantics: a signed approve=False is dropped by the
+        # mempool (see can_admit_vote) and by admission/gossip, so it must not
+        # contribute to the tally on the block-apply path either. Counting it
+        # let a proposer turn a validator's signed "no" into a "yes" and promote
+        # a rule update (issue #164). Soft no-op, never a hard reject: block
+        # validity has to stay deterministic across replays.
+        if vote.approve is False:
+            return False
+
         if uid not in self.pending_updates:
             # Non-duplicate vote targeting an update that is already approved-and-scheduled is invalid in context
             # "duplicate vote by the same validator for the same update_id in the same block is always a valid no-op"
@@ -842,10 +1012,13 @@ class ConsensusLifecycleManager:
                 # Activate
                 if uid in self.update_payloads:
                     update = self.update_payloads[uid]
-                    self.apply_host_contract_patch(
-                        update.host_contract_patch,
-                        effective_spec_texts=effective_spec_texts,
-                    )
+                    try:
+                        self.apply_host_contract_patch(
+                            update.host_contract_patch,
+                            effective_spec_texts=effective_spec_texts,
+                        )
+                    except ValueError as exc:
+                        raise GovernanceActivationError(str(exc)) from exc
                     newly_active.append(update)
                 self.archival_updates.add(uid)
                 if uid in self.votes:

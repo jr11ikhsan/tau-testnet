@@ -45,6 +45,15 @@ def get_args():
         ),
     )
     parser.add_argument(
+        "--recipient-policy-active", action="store_true",
+        help=(
+            "Activate recipient controls (i17/i16) from block 0. For a FRESH "
+            "chain only: on an existing chain this is a governance patch, "
+            "which audits the live spec first. Off by default so a genesis "
+            "generated without it stays byte-identical."
+        ),
+    )
+    parser.add_argument(
         "--faucet-amount", type=int, default=0,
         help=(
             "Coins that each new account receives one time, at the first "
@@ -167,6 +176,13 @@ def validate_consensus_rules(rules: str, validator_keys=None):
     except ImportError as e:
         print(f"[WARNING] tau_native not available to run static evaluation: {e}")
         return
+
+    from consensus.rule_fragment import RuleFragmentError, parse_rule_unit
+
+    try:
+        parse_rule_unit(tau_native.TauInterface.preprocess_spec_text(rules))
+    except RuleFragmentError as e:
+        raise SystemExit(f"error: consensus rules are outside the admitted syntax: {e.message}")
 
     # A rule that tests proposer membership reads i13 (proposer pubkey, bv[384]).
     # The probes below then feed i13 so the ABI check exercises the real branch.
@@ -318,6 +334,7 @@ def main():
     mech_meta = build_mechanism_metadata(
         args.vote_quorum, args.eligibility_mode, args.fee_beneficiary,
         approval_slots_active=bool(getattr(args, "approval_slots", False)),
+        recipient_policy_active=bool(getattr(args, "recipient_policy_active", False)),
         faucet_amount=args.faucet_amount,
     )
     consensus_meta = {
