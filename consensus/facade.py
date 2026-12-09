@@ -195,6 +195,15 @@ class TipAdmissionView:
         return getattr(lm, "approval_slots_active", False) is True
 
     @property
+    def recipient_policy_active(self) -> bool:
+        """Whether recipient controls (i17/i16) are active at the canonical tip.
+
+        Same source and same reasoning as `approval_slots_active` above.
+        """
+        lm = chain_state.get_committed_lifecycle_manager()
+        return lm is not None and getattr(lm, "recipient_policy_active", False) is True
+
+    @property
     def shared_rule_budget(self) -> Optional[tuple]:
         """(limits, accepted rule count, node total) at the canonical tip, or None before boot."""
         lm = chain_state.get_committed_lifecycle_manager()

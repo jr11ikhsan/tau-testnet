@@ -101,6 +101,18 @@ def execute(raw_command: str, container):
                 entry["activate_at_height"] = int(payload_obj.activate_at_height)
                 entry["host_contract_patch"] = payload_obj.host_contract_patch
                 entry["proposer_pubkey"] = payload_obj.proposer_pubkey
+            # Advisory re-validation against the CURRENT validator set: an update
+            # is checked when submitted, but activates later, and the tip moves in
+            # between (issue #24 ask 4). Informational only — consensus never
+            # reads it, so an operator gets a warning window while the terminal
+            # behaviour of a bad activation is unchanged.
+            #
+            # DEFERRED until after this lock block: for a patch carrying an
+            # activation flag (approval_slots_active / recipient_policy_active)
+            # the precheck audits the tip's effective spec texts, and the
+            # chain_state getters it reads take _rules_lock — which this block
+            # already holds, and the lock is not re-entrant. Running it here
+            # deadlocked the read (and, with it, the balance/sequence locks).
             scheduled_prechecks.append((entry, payload_obj))
             scheduled_updates.append(entry)
 
@@ -175,6 +187,52 @@ def execute(raw_command: str, container):
             "votes": sorted(votes, key=lambda entry: (entry["update_id"], entry["voter_pubkey"])),
             "lifecycle": lifecycle,
             "stream_widths": dict(tau_defs.HOST_STREAM_WIDTHS),
+            # Recipient controls (issues #47/#76): whether i17/i16 are
+            # reserved and the recipient gate runs, plus the capability
+            # summary a wallet needs to phrase the ask ("accepts payments
+            # held for up to ..."). The i17/i16 widths live here, in
+            # capabilities, NOT in HOST_STREAM_WIDTHS: that dict feeds
+            # clause-domain and width screens for live rules, and widening
+            # it would silently change what pre-existing rules may declare.
+            "recipient_policy_active": bool(
+                getattr(lm, "recipient_policy_active", False)
+            ),
+            "capabilities": {
+                "recipient_controls": {
+                    "active": bool(
+                        getattr(lm, "recipient_policy_active", False)
+                    ),
+                    "hold_stream": tau_defs.HOLD_STREAM_INDEX,
+                    "context_stream": tau_defs.CONTEXT_STREAM_INDEX,
+                    "hold_stream_width": tau_defs.RECIPIENT_STREAM_BV_WIDTH,
+                    "context_stream_width": tau_defs.RECIPIENT_STREAM_BV_WIDTH,
+                    # Condition facts (parts 3-4), same width, fed only
+                    # while active. The stream allocation is PROVISIONAL
+                    # (see tau_defs): it follows the canonical layout
+                    # proposed on issue #47 and moves if Bounty 01's
+                    # allocation decision lands differently.
+                    "allowance_stream": tau_defs.ALLOWANCE_STREAM_INDEX,
+                    "allowance_stream_width": tau_defs.RECIPIENT_STREAM_BV_WIDTH,
+                    "allowance_normalisation_seconds": tau_defs.SECONDS_PER_30_DAYS,
+                    "refund_delay_stream": tau_defs.REFUND_DELAY_STREAM_INDEX,
+                    "refund_delay_stream_width": tau_defs.RECIPIENT_STREAM_BV_WIDTH,
+                    "refund_delay_encoding": (
+                        "0 = never refundable, 1 = refundable at once, "
+                        "1 + N = refundable after N seconds"
+                    ),
+                    "expiry_stream": tau_defs.EXPIRY_STREAM_INDEX,
+                    "expiry_stream_width": tau_defs.RECIPIENT_STREAM_BV_WIDTH,
+                    "expiry_encoding": "seconds until the payment expires; 0 = never",
+                    "contexts": {
+                        "outgoing": tau_defs.CONTEXT_OUTGOING,
+                        "incoming_final": tau_defs.CONTEXT_INCOMING_FINAL,
+                        "incoming_time_park": tau_defs.CONTEXT_INCOMING_TIME_PARK,
+                        "incoming_height_park": tau_defs.CONTEXT_INCOMING_HEIGHT_PARK,
+                    },
+                    "guarded_mode": True,
+                    "preflight_command": "getrecipientpolicy",
+                },
+            },
         }
 
     # Advisory only: consensus never reads the verdict. It runs after the
