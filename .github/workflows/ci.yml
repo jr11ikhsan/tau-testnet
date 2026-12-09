@@ -122,5 +122,6 @@ jobs:
           tests/test_varian_b01_native.py
           tests/test_strategi_b01_native.py
           tests/test_materi_b01_native.py
+          tests/test_materi2_b01_native.py
           -p no:asyncio -v
           "
