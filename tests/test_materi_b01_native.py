@@ -179,7 +179,8 @@ def test_01_grant_lifecycle_and_determinism(chain):
         "sequence_number": a.sequence("carol"),
         "expiration_time": int(time.time()) + 3600,
         "expire_at_height": a.height() + 1000, "fee_limit": "5000",
-        "operations": {"200": "5", "202": "101", "233": PUB["alice"]},
+        "operations": {"200": "5", "202": "101",
+                       "233": "{ #x%s }:bv[384]" % PUB["alice"]},
     }
     sign_payload(payload, KEYS["carol"])
     wire = "sendtx '" + json.dumps(payload, separators=(",", ":")) + "'"
