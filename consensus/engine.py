@@ -2105,9 +2105,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     str(from_addr)[:10], str(to_addr)[:10],
                                     recip_info.get("reason"),
                                 )
-                                if not replay_mode:
-                                    accepted_in_block = False
-                                    hard_reject = True
+                                accepted_in_block = False
+                                hard_reject = True
                                 execution_success = False
                                 tx_receipt["reason"] = recip_info["reason"]
                                 tx_receipt["recipient_policy"] = {
@@ -2200,9 +2199,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         str(from_addr)[:10], str(to_addr)[:10],
                                         guarded_o5,
                                     )
-                                    if not replay_mode:
-                                        accepted_in_block = False
-                                        hard_reject = True
+                                    accepted_in_block = False
+                                    hard_reject = True
                                     execution_success = False
                                     tx_receipt["reason"] = "recipient_policy_block"
                                     tx_receipt["recipient_policy"] = {
