@@ -117,5 +117,6 @@ jobs:
           tests/test_varian_b02_native.py
           tests/test_rerun_b02_main569_native.py
           tests/test_histcost_b02_native.py
+          tests/test_readcost_b02_native.py
           -p no:asyncio -v
           "
