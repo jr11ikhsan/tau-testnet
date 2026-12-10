@@ -75,12 +75,13 @@ def test_no_reader_of_o200_o207_in_non_test_code():
 
 
 def test_clause_registry_is_per_account_keyed():
+    alice, bob = "aa" * 48, "bb" * 48  # pubkey48 hex, as the registry requires
     reg = ClauseRegistry()
-    reg[("alice", 5)] = "body-a"
-    reg[("bob", 5)] = "body-b"
-    reg[("alice", 5)] = "body-a2"  # replace own entry only
-    assert reg.get(("alice", 5)) == "body-a2"
-    assert reg.get(("bob", 5)) == "body-b"
+    reg[(alice, 5)] = "body-a"
+    reg[(bob, 5)] = "body-b"
+    reg[(alice, 5)] = "body-a2"  # replace own entry only
+    assert reg.get((alice, 5)) == "body-a2"
+    assert reg.get((bob, 5)) == "body-b"
     assert len(reg) == 2
     emit("REVISI-B01 clause-registry per-account key (owner,stream) isolated")
 
