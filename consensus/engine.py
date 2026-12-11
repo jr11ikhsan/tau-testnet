@@ -1579,6 +1579,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
             return lifecycle_mgr
 
+        # One block's recipient-gate attribution probes, counted across
+        # every transaction in block order. Count-based, so every
+        # validator stops attributing at the same evaluation; judging
+        # evaluations are never ceilinged (consensus/sender_policy.py).
+        gate_block_budget = sender_policy.GateEvaluationBudget(
+            ceiling=sender_policy.GATE_BLOCK_PROBE_CEILING)
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
@@ -1688,6 +1694,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             # 3. Transfers (key "1") - applied last to state, though input validation happened upstream
 
             tx_type = tx.get('tx_type', 'user_tx')
+            gate_eval_budget = sender_policy.GateEvaluationBudget(
+                block=gate_block_budget)
 
             # --- Fee preamble ---
             # Governance txs are exempt by design so validators never need
@@ -2098,6 +2106,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                     hold=hold, context=context, pool="apply",
                                     timeout=getattr(_session, "request_budget", None),
                                     facts=recip_facts,
+                                    eval_budget=gate_eval_budget,
                                 )
                             if recip_blocks:
                                 logger.info(

@@ -149,6 +149,7 @@ def execute(raw_command: str, container):
             tip.clause_for, address, values,
             hold=hold, context=context, pool="admission",
             facts=facts,
+            eval_budget=sender_policy.GateEvaluationBudget(),
         )
         data["evaluation"] = {
             "sender": sender,

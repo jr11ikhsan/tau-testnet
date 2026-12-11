@@ -158,8 +158,82 @@ def rule_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,
     )
 
 
+
+# --- Recipient-gate evaluation ceilings (issue #47, refusal bound) --------
+#
+# Attributing a refusal's reason re-judges the clause: one judging
+# evaluation plus probe families sized by the clause's own
+# change points and listed literals. Measured on this gate, the worst
+# refusal shape takes 20 evaluations in total (combined allow-list, hold
+# and condition facts; hold shapes 6, refuse-all 13), and one native
+# evaluation of the combined clause takes about 9 ms. Two ceilings bound
+# the optional part of that work -- the attribution probes -- by count,
+# never by time, so every node stops at the same evaluation:
+#
+# - per transaction: 40 evaluations, twice the worst measured refusal,
+#   so every measured shape keeps full attribution with 2x headroom;
+# - per block, probes only: 320, which at the measured evaluation cost
+#   is about a tenth of the 30-second block interval. Apply runs the
+#   same attribution probes as admission, so one block's reasons stay
+#   inside that share on every validator.
+#
+# The judging evaluation itself is never ceilinged: one evaluation per
+# gated transfer always runs, so a ceiling can lose a reason (the refusal
+# reads as the plain block) but can never change a verdict. The
+# time-based limit is separate and admission-only: sendtx charges gate
+# time to the sender's existing admission estimate bucket, which no
+# consensus path reads.
+GATE_TX_EVALUATION_CEILING = 40
+GATE_BLOCK_PROBE_CEILING = 320
+
+
+class _GateCeilingReached(Exception):
+    """Attribution probes hit an evaluation ceiling; the verdict stands."""
+
+
+class GateEvaluationBudget:
+    """Evaluation counter for one transaction's recipient-gate work.
+
+    `block` is the optional shared per-block probe budget (another
+    GateEvaluationBudget whose ceiling counts probes only). Judging
+    evaluations are counted but never refused; a probe past either
+    ceiling raises `_GateCeilingReached` before the clause runs.
+    """
+
+    def __init__(self, ceiling: int = GATE_TX_EVALUATION_CEILING,
+                 block: "GateEvaluationBudget" = None):
+        self.ceiling = int(ceiling)
+        self.block = block
+        self.evaluations = 0
+        self.probes = 0
+        self.ceiling_reached = False
+
+    def spend_judging(self) -> None:
+        self.evaluations += 1
+
+    def spend_probe(self) -> None:
+        if self.evaluations >= self.ceiling or (
+                self.block is not None
+                and self.block.probes >= self.block.ceiling):
+            self.ceiling_reached = True
+            raise _GateCeilingReached
+        self.evaluations += 1
+        self.probes += 1
+        if self.block is not None:
+            self.block.probes += 1
+            self.block.evaluations += 1
+
+
+def gate_applies(clause_for, recipient: str) -> bool:
+    """True when the recipient has an inbound-capable clause, i.e. the
+    gate would evaluate anything at all for a payment to them."""
+    body = clause_for(recipient, tau_defs.USER_POLICY_STREAM_INDEX)
+    return bool(body) and clause_is_inbound_capable(body)
+
+
 def clause_blocks(body, values: dict, *, pool: str,
-                  timeout=_SESSION_DEFAULT) -> tuple[bool, str]:
+                  timeout=_SESSION_DEFAULT,
+                  eval_budget: GateEvaluationBudget = None) -> tuple[bool, str]:
     """(blocked, detail) for `body` against one transfer's inputs.
 
     A clause that does not build, or that the engine refuses to step, blocks:
@@ -168,6 +242,10 @@ def clause_blocks(body, values: dict, *, pool: str,
     """
     if not body:
         return False, ""
+    if eval_budget is not None:
+        # A probe evaluation: refused before the clause runs when a
+        # ceiling is spent. The judging evaluation never passes a budget.
+        eval_budget.spend_probe()
     try:
         verdict = evaluator(pool).verdict(
             body, clause_inputs(values), timeout=timeout
@@ -610,7 +688,8 @@ def _threshold_verified(judge, *, cap: int, points, unit_max: int) -> bool:
 
 
 def _cap_verified(body, values: dict, *, cap: int, context: int,
-                  points, pool: str, timeout, facts: dict = None) -> bool:
+                  points, pool: str, timeout, facts: dict = None,
+                  eval_budget=None) -> bool:
     """`_threshold_verified` for the hold stream: the clause's verdict for
     THIS counterparty (the actual sender, amount, context and condition
     facts in `values`/`facts`) is a single threshold at `cap`, admitted
@@ -628,7 +707,7 @@ def _cap_verified(body, values: dict, *, cap: int, context: int,
         blocked, _ = clause_blocks(
             body, recipient_hold_inputs(
                 values, hold=hold, context=context, facts=facts),
-            pool=pool, timeout=timeout,
+            pool=pool, timeout=timeout, eval_budget=eval_budget,
         )
         return blocked
 
@@ -637,7 +716,8 @@ def _cap_verified(body, values: dict, *, cap: int, context: int,
 
 
 def _fact_refusal(body, values: dict, *, idx: int, fact_values: dict,
-                  hold: int, context: int, pool: str, timeout) -> dict:
+                  hold: int, context: int, pool: str, timeout,
+                  eval_budget=None) -> dict:
     """The receipt fields for a refusal attributed to ONE condition fact.
 
     The measured fact is node-computed, so it is always reported. A cap
@@ -665,7 +745,7 @@ def _fact_refusal(body, values: dict, *, idx: int, fact_values: dict,
             blocked, _ = clause_blocks(
                 body, recipient_hold_inputs(
                     values, hold=hold, context=context, facts=trial),
-                pool=pool, timeout=timeout,
+                pool=pool, timeout=timeout, eval_budget=eval_budget,
             )
             return blocked
 
@@ -738,7 +818,8 @@ def _listed_senders(body) -> list:
 def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
                             hold: int, context: int, pool: str,
                             timeout=_SESSION_DEFAULT,
-                            facts: dict = None):
+                            facts: dict = None,
+                            eval_budget: GateEvaluationBudget = None):
     """(blocked, info) for the recipient's clause on one inbound transfer.
 
     `values` is the transfer input map BEFORE the gate overlay; the overlay
@@ -787,10 +868,12 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
             body, recipient_hold_inputs(
                 values if vals is None else vals,
                 hold=h, context=context, facts=fv),
-            pool=pool, timeout=timeout,
+            pool=pool, timeout=timeout, eval_budget=eval_budget,
         )
         return blocked
 
+    if eval_budget is not None:
+        eval_budget.spend_judging()
     judged = recipient_hold_inputs(
         values, hold=hold, context=context, facts=fact_values)
     blocked, o5 = clause_blocks(body, judged, pool=pool, timeout=timeout)
@@ -804,129 +887,137 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
     }
     if context == tau_defs.CONTEXT_OUTGOING:
         return True, info
+    try:
 
-    # Was it the hold that refused, or the allow-list? Re-judge at hold 0 in
-    # the same context, facts unchanged: an allow-list block refuses at
-    # every hold.
-    if int(hold) > 0 and not judge(0, fact_values):
-        unit = "seconds" if context == tau_defs.CONTEXT_INCOMING_TIME_PARK \
-            else "blocks"
-        info.update({
-            "reason": "recipient_max_hold",
-            # The code the issues name for this refusal, carried alongside
-            # the measured hold and its unit so a wallet can always print
-            # the sentence ("accepts payments held for up to ...") — with
-            # the cap itself present only when verified below.
-            "code": "RECIPIENT_MAX_HOLD",
-            "hold": int(hold),
-            "unit": unit,
-        })
-        points = _branch_change_points(
-            body, context, _fed_values(values, context, fact_values))
-        candidate = min(points) if points else None
-        if candidate is not None and _cap_verified(
-            body, values, cap=candidate, context=context, points=points,
-            pool=pool, timeout=timeout, facts=fact_values,
-        ):
-            info["cap_kind"] = "threshold"
-            info["max_hold_seconds" if unit == "seconds"
-                 else "max_hold_blocks"] = candidate
-        else:
-            info["cap_kind"] = "rule"
-        return True, info
-
-    # Was it a condition fact? A fact caused the block when SOME value of
-    # that fact alone admits the payment with everything else unchanged.
-    # The probes are 0, 1, the unit maximum, and the branch's change
-    # points for that stream and their successors. Zero is probed but
-    # not privileged: a clause may refuse a fact's zero value (a
-    # recipient who requires refundability refuses "never"), so
-    # attribution is the existence of an admitting value, never the
-    # assumption that zeroing must admit.
-    for idx in tau_defs.recipient_fact_indices():
-        points = _branch_change_points(
-            body, context, _fed_values(values, context, fact_values),
-            stream=idx) or []
-        unit_max = (1 << 64) - 1
-        probes = {0, 1, unit_max}
-        for point in points:
-            probes.add(min(point, unit_max))
-            probes.add(min(point + 1, unit_max))
-        for probe in sorted(probes):
-            if probe == fact_values[idx]:
-                continue
-            trial = dict(fact_values)
-            trial[idx] = probe
-            if not judge(int(hold), trial):
-                info.update(_fact_refusal(
-                    body, values, idx=idx, fact_values=fact_values,
-                    hold=int(hold), context=context, pool=pool,
-                    timeout=timeout,
-                ))
-                return True, info
-
-    # No single fact explains it: the facts together may (zeroing every
-    # fact admits, zeroing any one does not).
-    if any(fact_values.values()) and not judge(int(hold), zero_facts):
-        info.update({
-            "reason": "recipient_condition_block",
-            "code": "RECIPIENT_CONDITION_BLOCK",
-            "allowance_30d": fact_values[tau_defs.ALLOWANCE_STREAM_INDEX],
-            "refund_delay": fact_values[tau_defs.REFUND_DELAY_STREAM_INDEX],
-            "expiry_seconds": fact_values[tau_defs.EXPIRY_STREAM_INDEX],
-            "cap_kind": "rule",
-        })
-        return True, info
-
-    # Hold and facts together may: hold 0 with the facts unchanged
-    # refused above, zeroed facts at the full hold refused just above,
-    # and neither alone admits — if hold 0 with zeroed facts admits,
-    # the two causes are proven jointly and reported together.
-    if int(hold) > 0 and any(fact_values.values()) \
-            and not judge(0, zero_facts):
-        info.update({
-            "reason": "recipient_condition_block",
-            "code": "RECIPIENT_CONDITION_BLOCK",
-            "hold": int(hold),
-            "unit": "seconds"
-                    if context == tau_defs.CONTEXT_INCOMING_TIME_PARK
-                    else "blocks",
-            "allowance_30d": fact_values[tau_defs.ALLOWANCE_STREAM_INDEX],
-            "refund_delay": fact_values[tau_defs.REFUND_DELAY_STREAM_INDEX],
-            "expiry_seconds": fact_values[tau_defs.EXPIRY_STREAM_INDEX],
-            "cap_kind": "rule",
-        })
-        return True, info
-
-    # Was it the allow-list? Replace the sender with a literal the
-    # clause itself lists on i3, everything else — hold, context,
-    # facts, amount — exactly as judged: if that admits, the sender
-    # not being listed caused the block. If every listed literal still
-    # refuses (bad terms, an amount floor, anything else), no code is
-    # attributed.
-    for listed in _listed_senders(body):
-        trial = dict(values or {})
-        for alias in (3, "3", "i3"):
-            trial.pop(alias, None)
-        trial[3] = "{ #x" + listed + " }:bv[384]"
-        if not judge(int(hold), fact_values, vals=trial):
-            sender = None
-            for alias in (3, "3", "i3"):
-                raw = (values or {}).get(alias)
-                if raw is not None:
-                    match = re.search(r"#x([0-9a-fA-F]+)", str(raw))
-                    sender = _padded_key_literal(
-                        match.group(1)) if match else str(raw)
-                    break
+        # Was it the hold that refused, or the allow-list? Re-judge at hold 0 in
+        # the same context, facts unchanged: an allow-list block refuses at
+        # every hold.
+        if int(hold) > 0 and not judge(0, fact_values):
+            unit = "seconds" if context == tau_defs.CONTEXT_INCOMING_TIME_PARK \
+                else "blocks"
             info.update({
-                "reason": "recipient_sender_not_allowed",
-                "code": "RECIPIENT_SENDER_NOT_ALLOWED",
-                "sender": sender,
+                "reason": "recipient_max_hold",
+                # The code the issues name for this refusal, carried alongside
+                # the measured hold and its unit so a wallet can always print
+                # the sentence ("accepts payments held for up to ...") — with
+                # the cap itself present only when verified below.
+                "code": "RECIPIENT_MAX_HOLD",
+                "hold": int(hold),
+                "unit": unit,
+            })
+            points = _branch_change_points(
+                body, context, _fed_values(values, context, fact_values))
+            candidate = min(points) if points else None
+            if candidate is not None and _cap_verified(
+                body, values, cap=candidate, context=context, points=points,
+                pool=pool, timeout=timeout, facts=fact_values,
+                eval_budget=eval_budget,
+            ):
+                info["cap_kind"] = "threshold"
+                info["max_hold_seconds" if unit == "seconds"
+                     else "max_hold_blocks"] = candidate
+            else:
+                info["cap_kind"] = "rule"
+            return True, info
+
+        # Was it a condition fact? A fact caused the block when SOME value of
+        # that fact alone admits the payment with everything else unchanged.
+        # The probes are 0, 1, the unit maximum, and the branch's change
+        # points for that stream and their successors. Zero is probed but
+        # not privileged: a clause may refuse a fact's zero value (a
+        # recipient who requires refundability refuses "never"), so
+        # attribution is the existence of an admitting value, never the
+        # assumption that zeroing must admit.
+        for idx in tau_defs.recipient_fact_indices():
+            points = _branch_change_points(
+                body, context, _fed_values(values, context, fact_values),
+                stream=idx) or []
+            unit_max = (1 << 64) - 1
+            probes = {0, 1, unit_max}
+            for point in points:
+                probes.add(min(point, unit_max))
+                probes.add(min(point + 1, unit_max))
+            for probe in sorted(probes):
+                if probe == fact_values[idx]:
+                    continue
+                trial = dict(fact_values)
+                trial[idx] = probe
+                if not judge(int(hold), trial):
+                    info.update(_fact_refusal(
+                        body, values, idx=idx, fact_values=fact_values,
+                        hold=int(hold), context=context, pool=pool,
+                        timeout=timeout, eval_budget=eval_budget,
+                    ))
+                    return True, info
+
+        # No single fact explains it: the facts together may (zeroing every
+        # fact admits, zeroing any one does not).
+        if any(fact_values.values()) and not judge(int(hold), zero_facts):
+            info.update({
+                "reason": "recipient_condition_block",
+                "code": "RECIPIENT_CONDITION_BLOCK",
+                "allowance_30d": fact_values[tau_defs.ALLOWANCE_STREAM_INDEX],
+                "refund_delay": fact_values[tau_defs.REFUND_DELAY_STREAM_INDEX],
+                "expiry_seconds": fact_values[tau_defs.EXPIRY_STREAM_INDEX],
+                "cap_kind": "rule",
             })
             return True, info
 
-    return True, info
+        # Hold and facts together may: hold 0 with the facts unchanged
+        # refused above, zeroed facts at the full hold refused just above,
+        # and neither alone admits — if hold 0 with zeroed facts admits,
+        # the two causes are proven jointly and reported together.
+        if int(hold) > 0 and any(fact_values.values()) \
+                and not judge(0, zero_facts):
+            info.update({
+                "reason": "recipient_condition_block",
+                "code": "RECIPIENT_CONDITION_BLOCK",
+                "hold": int(hold),
+                "unit": "seconds"
+                        if context == tau_defs.CONTEXT_INCOMING_TIME_PARK
+                        else "blocks",
+                "allowance_30d": fact_values[tau_defs.ALLOWANCE_STREAM_INDEX],
+                "refund_delay": fact_values[tau_defs.REFUND_DELAY_STREAM_INDEX],
+                "expiry_seconds": fact_values[tau_defs.EXPIRY_STREAM_INDEX],
+                "cap_kind": "rule",
+            })
+            return True, info
 
+        # Was it the allow-list? Replace the sender with a literal the
+        # clause itself lists on i3, everything else — hold, context,
+        # facts, amount — exactly as judged: if that admits, the sender
+        # not being listed caused the block. If every listed literal still
+        # refuses (bad terms, an amount floor, anything else), no code is
+        # attributed.
+        for listed in _listed_senders(body):
+            trial = dict(values or {})
+            for alias in (3, "3", "i3"):
+                trial.pop(alias, None)
+            trial[3] = "{ #x" + listed + " }:bv[384]"
+            if not judge(int(hold), fact_values, vals=trial):
+                sender = None
+                for alias in (3, "3", "i3"):
+                    raw = (values or {}).get(alias)
+                    if raw is not None:
+                        match = re.search(r"#x([0-9a-fA-F]+)", str(raw))
+                        sender = _padded_key_literal(
+                            match.group(1)) if match else str(raw)
+                        break
+                info.update({
+                    "reason": "recipient_sender_not_allowed",
+                    "code": "RECIPIENT_SENDER_NOT_ALLOWED",
+                    "sender": sender,
+                })
+                return True, info
+
+        return True, info
+
+    except _GateCeilingReached:
+        # The judging evaluation already refused this payment; only the
+        # reason attribution ran out of evaluations. Plain block, labelled,
+        # never a guessed code and never a changed verdict.
+        info["attribution"] = "evaluation_ceiling"
+        return True, info
 
 # A guarded unit scopes on its owner by comparing i12 against the owner's
 # key as a full-width literal: `i12[t] = { #xKEY }:bv[384]` (the stream

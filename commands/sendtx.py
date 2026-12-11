@@ -561,7 +561,8 @@ def _sender_clause_blocks(tip_view, sender_pubkey, values, budget):
 
 def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context,
                             budget, transfer_details, transfer_index,
-                            facts=None):
+                            facts=None, sender_pubkey=None, eval_budget=None,
+                            charge_bucket=True):
     """The rejection envelope when the recipient's own policy refuses one
     transfer, or None when it does not.
 
@@ -576,11 +577,47 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
     (parts 3-4) carries its own code with the measured fact, and for the
     allowance the verified cap under the same rule.
     """
-    blocked, info = _policy_call(lambda: sender_policy.recipient_clause_blocks(
-        tip_view.clause_for, recipient_pubkey, values,
-        hold=hold, context=context, pool="admission", timeout=budget,
-        facts=facts,
-    ))
+    # Gate time is charged to the sender's existing admission estimate
+    # bucket -- the same keyed bucket, capacity and refill fee estimates
+    # already use -- so one key's share covers estimates and recipient
+    # gate work together. Only a transfer the gate would actually
+    # evaluate is checked, and only a refusal is charged: a recipient
+    # with no inbound-capable clause costs the sender nothing here, and
+    # an admitted payment pays its fee instead -- the bucket bounds the
+    # work no fee covers, it never throttles settling payments. A sender
+    # whose share is spent is refused before the gate even for a payment
+    # that would have settled; that is what a spent share means, and the
+    # refusal is labelled retryable. An estimate
+    # request already charges its whole elapsed time to this bucket, so
+    # its caller passes charge_bucket=False rather than counting the gate
+    # twice. The bucket is admission-only and time-based; no consensus
+    # path reads it. The deterministic bound is the evaluation ceiling
+    # in eval_budget, which apply enforces by the same count.
+    metered = bool(sender_pubkey) and charge_bucket and \
+        sender_policy.gate_applies(tip_view.clause_for, recipient_pubkey)
+    if metered and not _estimate_buckets.admit(sender_pubkey):
+        return _qt_err(
+            "ADMISSION_RATE_LIMITED",
+            "This sender used its share of admission evaluation on this "
+            "node; please retry.",
+            transfer_index=transfer_index,
+            retryable=True,
+        )
+    gate_started = _estimate_buckets.clock() if metered else None
+    try:
+        blocked, info = _policy_call(lambda: sender_policy.recipient_clause_blocks(
+            tip_view.clause_for, recipient_pubkey, values,
+            hold=hold, context=context, pool="admission", timeout=budget,
+            facts=facts, eval_budget=eval_budget,
+        ))
+    except BaseException:
+        if gate_started is not None:
+            _estimate_buckets.charge(
+                sender_pubkey, _estimate_buckets.clock() - gate_started)
+        raise
+    if gate_started is not None and blocked:
+        _estimate_buckets.charge(
+            sender_pubkey, _estimate_buckets.clock() - gate_started)
     if not blocked:
         return None
     if info.get("reason") in (
@@ -1153,6 +1190,11 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     # Read once: every step of one request is judged at the same moment.
     admission_ts = _admission_timestamp()
 
+    # One recipient-gate evaluation budget for the whole transaction:
+    # every gated transfer's judging evaluation and attribution probes
+    # count against the same ceiling (consensus/sender_policy.py).
+    gate_eval_budget = sender_policy.GateEvaluationBudget()
+
     try:
         if tx_type in (TX_TYPE_RULE_OFFER, TX_TYPE_RULE_OFFER_ACCEPT):
             refusal = _clause_build_refusal(
@@ -1498,6 +1540,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                                 transfer_details=transfer_details,
                                 transfer_index=i + 1,
                                 facts=recip_facts,
+                                sender_pubkey=sender_pubkey,
+                                eval_budget=gate_eval_budget,
+                                charge_bucket=estimate_started is None,
                             )
                             if refusal is not None:
                                 return refusal
