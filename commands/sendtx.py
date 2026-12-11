@@ -60,7 +60,7 @@ from db import add_mempool_tx
 from network import bus as network_bus
 from network.protocols import TAU_MAX_TX_BYTES_BY_TYPE
 import api_response
-from rate_limit import KeyedBuckets
+from rate_limit import KeyedBuckets, SharedBucket
 
 
 logger = logging.getLogger(__name__)
@@ -74,9 +74,33 @@ _ESTIMATE_MAX_KEYS = 4096
 _estimate_buckets = KeyedBuckets(_ESTIMATE_SLOT_SECONDS_BURST,
                                  _ESTIMATE_SLOT_SECONDS_PER_SEC, _ESTIMATE_MAX_KEYS)
 
+# The per-key bucket bounds one sender; it does not bound many keys.
+# Measured (tests/test_b03_manykey.py): the widest ceilinged refusal
+# costs 0.365 slot-seconds at the measured evaluation cost, one key
+# refills 0.25 slot-seconds per second, and the admission evaluator
+# is one serialized worker -- so refusal work occupies 26% of that
+# worker from one key, 52% from two, 77% from three, and 100% from
+# four keys up, indefinitely. The connection limiter does not close
+# this: it meters commands per connection (burst 10, refill 5/s,
+# sendtx in the general tier), and one host may hold 16 TCP
+# connections, a demand of 80 commands/s against a service rate of
+# about 2.7 ceilinged refusals/s at the local evaluation cost. This
+# shared bucket bounds the aggregate the same way the keyed bucket
+# bounds one sender: refusal gate time is charged to both. Refill
+# 0.5 slot-seconds per second caps sustained refusal work at half
+# the admission worker, leaving the other half for admitted
+# payments' judging evaluations and estimates; burst 1.0 is two
+# per-key bursts, about one second of the worker. Admission-only
+# and time-based like the keyed bucket; no consensus path reads it.
+_GATE_AGGREGATE_SLOT_SECONDS_PER_SEC = 0.5
+_GATE_AGGREGATE_SLOT_SECONDS_BURST = 1.0
+_gate_aggregate_bucket = SharedBucket(_GATE_AGGREGATE_SLOT_SECONDS_BURST,
+                                      _GATE_AGGREGATE_SLOT_SECONDS_PER_SEC)
+
 
 def reset_estimate_limits() -> None:
     _estimate_buckets.clear()
+    _gate_aggregate_bucket.clear()
 
 
 def _qt_ok(tx_hash: str, message: str = "Transaction queued.", **extra) -> dict:
@@ -593,6 +617,15 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
     # twice. The bucket is admission-only and time-based; no consensus
     # path reads it. The deterministic bound is the evaluation ceiling
     # in eval_budget, which apply enforces by the same count.
+    # The same refusal time is also charged to the shared aggregate
+    # bucket above, so spreading a flood over many keys meets the
+    # aggregate bound instead of multiplying the per-key share. The
+    # trade-off is stated plainly: while the aggregate share is
+    # spent, a gated payment from any sender is refused before the
+    # gate, labelled retryable, rather than queueing behind refusal
+    # work on the serialized admission worker; a recipient with no
+    # inbound-capable clause is still neither checked nor charged,
+    # and the refill restores the share within seconds.
     metered = bool(sender_pubkey) and charge_bucket and \
         sender_policy.gate_applies(tip_view.clause_for, recipient_pubkey)
     if metered and not _estimate_buckets.admit(sender_pubkey):
@@ -600,6 +633,14 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
             "ADMISSION_RATE_LIMITED",
             "This sender used its share of admission evaluation on this "
             "node; please retry.",
+            transfer_index=transfer_index,
+            retryable=True,
+        )
+    if metered and not _gate_aggregate_bucket.admit():
+        return _qt_err(
+            "ADMISSION_RATE_LIMITED",
+            "This node used its share of admission evaluation for "
+            "refused payments; please retry.",
             transfer_index=transfer_index,
             retryable=True,
         )
@@ -612,12 +653,14 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
         ))
     except BaseException:
         if gate_started is not None:
-            _estimate_buckets.charge(
-                sender_pubkey, _estimate_buckets.clock() - gate_started)
+            elapsed = _estimate_buckets.clock() - gate_started
+            _estimate_buckets.charge(sender_pubkey, elapsed)
+            _gate_aggregate_bucket.charge(elapsed)
         raise
     if gate_started is not None and blocked:
-        _estimate_buckets.charge(
-            sender_pubkey, _estimate_buckets.clock() - gate_started)
+        elapsed = _estimate_buckets.clock() - gate_started
+        _estimate_buckets.charge(sender_pubkey, elapsed)
+        _gate_aggregate_bucket.charge(elapsed)
     if not blocked:
         return None
     if info.get("reason") in (

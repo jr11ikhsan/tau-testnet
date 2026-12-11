@@ -94,3 +94,34 @@ class KeyedBuckets:
     def __len__(self) -> int:
         with self._lock:
             return len(self._buckets)
+
+
+class SharedBucket:
+    """One TokenBucket shared by every key, behind one lock.
+
+    The aggregate counterpart of KeyedBuckets: where a keyed bucket
+    bounds one sender's share, this bounds the total charged by all
+    senders together, however many keys they spread over.
+    """
+
+    def __init__(self, capacity: float, refill_per_second: float,
+                 clock=time.monotonic):
+        self.capacity = capacity
+        self.refill_per_second = refill_per_second
+        self.clock = clock
+        self._bucket = TokenBucket(capacity, refill_per_second, clock())
+        self._lock = threading.Lock()
+
+    def admit(self) -> bool:
+        """True when the shared balance is above zero. Takes nothing."""
+        with self._lock:
+            return self._bucket.has_credit(self.clock())
+
+    def charge(self, amount: float) -> None:
+        with self._lock:
+            self._bucket.charge(amount, self.clock())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._bucket = TokenBucket(self.capacity,
+                                       self.refill_per_second, self.clock())
