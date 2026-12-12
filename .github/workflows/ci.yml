@@ -120,5 +120,6 @@ jobs:
           tests/test_readcost_b02_native.py
           tests/test_verdict_b02_native.py
           tests/test_record_b02_native.py
+          tests/test_promotion_b02_native.py
           -p no:asyncio -v
           "
