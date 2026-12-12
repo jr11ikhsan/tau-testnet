@@ -10,7 +10,7 @@ import pytest
 
 import tau_admission
 from commands import sendtx
-from rate_limit import KeyedBuckets
+from rate_limit import KeyedBuckets, SharedBucket
 from tests.test_checktx_estimate import _check, _payload, node  # noqa: F401
 
 ESTIMATE_TAKES = 2.0
@@ -31,6 +31,9 @@ def clock(node, monkeypatch):
     buckets = sendtx._estimate_buckets
     monkeypatch.setattr(sendtx, "_estimate_buckets", KeyedBuckets(
         buckets.capacity, buckets.refill_per_second, buckets.max_keys, clock=clock))
+    aggregate = sendtx._gate_aggregate_bucket
+    monkeypatch.setattr(sendtx, "_gate_aggregate_bucket", SharedBucket(
+        aggregate.capacity, aggregate.refill_per_second, clock=clock))
     close = sendtx._AdmissionTau.close
 
     def slow_close(self):
@@ -63,11 +66,11 @@ def test_a_key_pays_for_the_time_it_held_the_slot(clock):
     assert clock.now == 2.0
     assert _refused_before_the_slot()
 
-    # rule_offer_accept is signed by the second key.
-    env = _estimate("rule_offer_accept")
-    assert "error" not in env, env
-    assert clock.now == 4.0
-    assert _refused_before_the_slot()
+    # rule_offer_accept is signed by the second key, whose own share is
+    # full -- but the estimate also charges the shared aggregate bucket
+    # (burst 1.0, refill 0.5/s), and the first 2 s estimate spent it, so
+    # a fresh key does not multiply the node's estimate share.
+    assert _refused_before_the_slot("rule_offer_accept")
 
     clock.now = 7.99
     assert _refused_before_the_slot()

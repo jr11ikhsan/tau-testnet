@@ -1223,6 +1223,17 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     if estimate:
         if not _estimate_buckets.admit(sender_pubkey):
             return _estimate_busy("This sender used its share of fee estimates; please retry.")
+        # Estimates (checktx estimate takes this same path) charge the
+        # shared aggregate bucket as well as the sender's own: the
+        # per-key bucket alone lets many keys each hold a full estimate
+        # share, the same multiplication the aggregate bucket exists
+        # to bound for refusal gate work. The whole elapsed estimate
+        # time is charged to both in the finally below, so spreading
+        # estimates over fresh keys meets the same aggregate bound.
+        if not _gate_aggregate_bucket.admit():
+            return _estimate_busy(
+                "This node used its share of admission evaluation; "
+                "please retry.")
         estimate_started = _estimate_buckets.clock()
     admission_tau = _AdmissionTau(
         candidate_rules=(admission_candidate,) if admission_candidate else (),
@@ -1904,8 +1915,9 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     finally:
         admission_tau.close()
         if estimate_started is not None:
-            _estimate_buckets.charge(sender_pubkey,
-                                     _estimate_buckets.clock() - estimate_started)
+            elapsed = _estimate_buckets.clock() - estimate_started
+            _estimate_buckets.charge(sender_pubkey, elapsed)
+            _gate_aggregate_bucket.charge(elapsed)
 
 
 def execute(raw_command: str, container):
