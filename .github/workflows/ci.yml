@@ -115,5 +115,6 @@ jobs:
           tests/test_revisi_b01_handler.py
           tests/test_suplemen_b01_record.py
           tests/test_balasan_b01_siklus.py
+          tests/test_budget_b01_batas.py
           -p no:asyncio -v
           "
