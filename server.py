@@ -69,6 +69,7 @@ _EXPENSIVE_COMMANDS = frozenset({
     "getblocks",
     "getallaccounts",
     "gettaustate",
+    "getaccountrules",
     "getgovernance",
     "history",
 })
