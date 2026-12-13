@@ -125,7 +125,7 @@ class RebuildReadsTestCase(ReorgRestoreTestCase):
         """The error of `checktx estimate`. A busy estimate slot stops the
         estimate right after its funds check, so no Tau context starts."""
         with patch("tau_admission.enabled", return_value=True), \
-                patch.object(sendtx._estimate_buckets, "admit", return_value=False):
+                patch.object(sendtx._estimate_buckets, "reserve", return_value=False):
             resp = json.loads(checktx.execute(f"checktx estimate {json.dumps(tx)}", self.container))
         self.assertEqual(resp["status"], "error", resp)
         return resp["error"]
