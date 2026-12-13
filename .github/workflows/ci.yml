@@ -125,5 +125,6 @@ jobs:
           tests/test_efek_b02_native.py
           tests/test_provenance_b02_native.py
           tests/test_repeat_loss_b02_native.py
+          tests/test_pjr_b02_native.py
           -p no:asyncio -v
           "

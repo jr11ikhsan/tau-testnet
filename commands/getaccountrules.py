@@ -251,6 +251,31 @@ def _derive(db_path):
             shape_cache[text] = shared_rule_shape(text)
         return shape_cache[text]
 
+    # Provenance-steal guard: identical text occurring more often
+    # in the chain than it has journal revisions, with the excess
+    # in a duplicate (sender, sequence_number) group, cannot be
+    # attributed from journal + block bodies alone (a revision
+    # records no height or tx; there is no receipt table). Greedy
+    # text-FIFO would let a rejected occurrence steal a later
+    # accepted one's revision. Such groups answer
+    # attribution_ambiguous instead -- in either order.
+    from collections import Counter
+    occ_by_text = Counter()
+    group_sizes = Counter()
+    for block in chain:
+        for tx in block.get("transactions") or []:
+            text = (tx.get("operations") or {}).get("0")
+            if isinstance(text, str) and text.strip():
+                text = text.strip()
+                occ_by_text[text] += 1
+                group_sizes[(tx.get("sender_pubkey"),
+                             tx.get("sequence_number"), text)] += 1
+    rev_by_text = Counter(e.rule_text for e in revisions)
+    ambiguous_groups = {
+        key for key, size in group_sizes.items()
+        if size > 1 and occ_by_text[key[2]] > rev_by_text.get(key[2], 0)}
+    ambiguous_seen = Counter()
+
     outcomes = []
     count = nodes = 0
     rev_i = 0
@@ -270,22 +295,66 @@ def _derive(db_path):
                    "tx_id": tx_ids[idx] if idx < len(tx_ids) else None,
                    "sender": tx.get("sender_pubkey"), "rule_text": text,
                    "_builder": builder}
-            match = next((j for j in range(rev_i, len(revisions))
-                          if revisions[j].rule_text == text), None)
-            if match is not None:
+            group = (tx.get("sender_pubkey"),
+                     tx.get("sequence_number"), text)
+            if group in ambiguous_groups:
+                # One revision in the group belongs to exactly one
+                # occurrence; consume it unattributed on the first
+                # row so later rows keep their alignment, and count
+                # the group once toward the shared budget.
+                ambiguous_seen[group] += 1
+                if ambiguous_seen[group] == 1:
+                    match = next(
+                        (j for j in range(rev_i, len(revisions))
+                         if revisions[j].rule_text == text), None)
+                    if match is not None:
+                        system_revisions += match - rev_i
+                        rev_i = match + 1
+                    if counts_toward_shared_budget(text):
+                        shape = shape_of(text)
+                        count += 1
+                        nodes += shape.nodes if shape else 0
+                row.update(status="attribution_ambiguous",
+                           reason="duplicate_sequence_same_text",
+                           journal_seq=None, outcome=None,
+                           clause_id=f"h{h}tx{idx}")
+                row["_prov"] = (
+                    "journal_revision_unattributed",
+                    "attribution_ambiguous",
+                    "duplicate_sequence_same_text",
+                    "not_recorded")
+            elif (match := next(
+                    (j for j in range(rev_i, len(revisions))
+                     if revisions[j].rule_text == text), None)) is not None:
                 system_revisions += match - rev_i
                 entry = revisions[match]
                 rev_i = match + 1
-                row.update(status="accepted", reason=None,
-                           journal_seq=entry.seq, outcome=entry.outcome,
-                           clause_id=f"j{entry.seq}")
-                row["_prov"] = ("journal_revision",
-                                entry.outcome or "accepted",
-                                None, "not_recorded")
-                if counts_toward_shared_budget(text):
-                    shape = shape_of(text)
-                    count += 1
-                    nodes += shape.nodes if shape else 0
+                if entry.outcome in ("REJECTED_RULE",
+                                     "REJECTED_NOT_ROUTED",
+                                     "INCOMPLETE"):
+                    # A journal revision the engine refused is not
+                    # an applied clause: never "accepted", never an
+                    # effect verdict, and it does not count toward
+                    # the shared budget.
+                    row.update(status="failed", reason=entry.outcome,
+                               journal_seq=entry.seq,
+                               outcome=entry.outcome,
+                               clause_id=f"j{entry.seq}")
+                    row["_prov"] = ("journal_revision",
+                                    entry.outcome,
+                                    entry.outcome, "journal_revision")
+                else:
+                    row.update(status="accepted", reason=None,
+                               journal_seq=entry.seq,
+                               outcome=entry.outcome,
+                               clause_id=f"j{entry.seq}")
+                    row["_prov"] = ("journal_revision",
+                                    entry.outcome or "accepted",
+                                    None, "not_recorded")
+                    if counts_toward_shared_budget(text):
+                        shape = shape_of(text)
+                        count += 1
+                        nodes += shape.nodes if shape else 0
             else:
                 reason = "not_recorded"
                 shape = shape_of(text)
