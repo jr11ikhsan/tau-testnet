@@ -26,13 +26,35 @@ Every accepted clause also carries a three-valued effect label
 present_entailed only by exhaustive formula check over a bounded
 relevant domain, otherwise present_effect_unknown -- never inactive
 or replaced; a newer clause writing a shared output stream is only a
-partial_replacement_candidate marker). Effect labels are computed
-once per (db, head, height) and cached; a cold computation that
-passes the budget returns deadline_exceeded with no partial data and
-the next read answers warm from cache. Failed clauses carry no
-effect label, and a corrupt journal refuses before any label exists.
+partial_replacement_candidate marker). Effect labeling is
+asynchronous: labels are cached per (block_hash, unit_id), the
+synchronous answer never waits for the witness search -- a unit
+whose label is not computed yet answers `pending`, labelled as
+such, inside the read budget, and a later read answers the full
+label from cache. A moved head is a new block_hash key, so a label
+computed for an old head is never served for a new one. Failed
+clauses carry no effect label, and a corrupt journal refuses before
+any label exists.
+
+Each outcome row also carries provenance (the recorded outcome and
+reason and where each came from -- the journal revision for an
+accepted clause, main's own budget screen re-derived for a
+rejected-in-block row, `not_recorded` when neither records a
+reason; the block builder from the header proposer, foreign when
+the proposer is not the clause sender) and a presence proof: a
+Merkle coverage root over exactly the outcome rows in the answer,
+with a per-row inclusion proof a reader can recompute from the
+answer fields alone. Coverage gaps are named explicitly by block
+hash. Before any answer is built the canonical chain is checked
+against its own commitments -- every block hash recomputed from
+its header, parent linkage and height sequence, the transaction
+merkle root, the header state_hash, and the proposer consensus
+proof on the head and on every block carrying a rule outcome. A
+mismatch refuses the whole answer with a labelled error and no
+clauses (fail-closed), never partial data under a stale head.
 """
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -56,15 +78,24 @@ CANDIDATE_CAP = 24
 EXHAUSTIVE_CAP = 64
 _cache = {}
 _cache_lock = threading.Lock()
-_effect_cache = {}
+# Async effect labels, keyed (block_hash, unit_id): block_hash is the
+# canonical block at the requested height, so the label is bound to
+# exactly the context it was computed in; a moved head misses the
+# cache by construction. Bounded, oldest evicted first.
+_effect_unit_cache = {}
+_effect_jobs = {}
+_effect_cold_ms = {}
 _effect_lock = threading.Lock()
+_effect_compute_lock = threading.Lock()
+_EFFECT_UNIT_CAP = 512
 
 
 class _Refused(Exception):
-    def __init__(self, label, detail):
+    def __init__(self, label, detail, extra=None):
         super().__init__(f"{label}: {detail}")
         self.label = label
         self.detail = detail
+        self.extra = extra or {}
 
 
 def _journal_rows(conn):
@@ -82,6 +113,61 @@ def _journal_rows(conn):
              "outcome": r[8], "result_fingerprint": r[9],
              "identity": json.loads(r[10]) if r[10] else None,
              "prev": r[11], "link": r[12]} for r in rows]
+
+
+def _verify_authoritative(chain, head_hash):
+    """Check the canonical chain against its own commitments before
+    any answer is built from it: block hash recomputed from the
+    header (Block.from_dict also checks the transaction merkle root
+    and tx_ids against the body), parent linkage, height sequence,
+    a present header state_hash past genesis, and the proposer
+    consensus proof on the head block and on every block carrying a
+    rule transaction -- so a builder claim in provenance is the
+    signed proposer, not a name anyone wrote into a header. Any
+    mismatch refuses the whole answer (fail-closed). Genesis keeps
+    main's own exemption (provisioned, all-zero proposer sentinel).
+    """
+    from block import Block
+
+    def mismatch(block, check, detail):
+        raise _Refused(
+            "authoritative_mismatch", detail,
+            {"mismatch": {"block_hash": block.get("block_hash"),
+                          "height": block["header"]["block_number"],
+                          "check": check}})
+
+    if chain[-1].get("block_hash") != head_hash:
+        mismatch(chain[-1], "head",
+                 "walked chain does not end at the canonical head")
+    for i, block in enumerate(chain):
+        header = block["header"]
+        h = int(header["block_number"])
+        if h != i:
+            mismatch(block, "height_sequence",
+                     f"block at chain position {i} claims height {h}")
+        if i and header["previous_hash"] != chain[i - 1]["block_hash"]:
+            mismatch(block, "parent_linkage",
+                     f"block {h} does not link to its parent hash")
+        try:
+            parsed = Block.from_dict(block)
+        except Exception as exc:
+            mismatch(block, "block_hash_or_body",
+                     f"block {h} fails hash/body verification: {exc}")
+        if h == 0:
+            continue
+        state_hash = str(header.get("state_hash") or "")
+        if not state_hash or set(state_hash) == {"0"}:
+            mismatch(block, "state_hash",
+                     f"block {h} carries no header state_hash")
+        carries_rule = any(
+            isinstance((tx.get("operations") or {}).get("0"), str)
+            and (tx.get("operations") or {})["0"].strip()
+            for tx in (block.get("transactions") or []))
+        if (carries_rule or block.get("block_hash") == head_hash) \
+                and not parsed.verify_consensus_proof():
+            mismatch(block, "consensus_proof",
+                     f"block {h} proposer proof does not verify for "
+                     f"proposer {str(header.get('proposer_pubkey'))[:16]}")
 
 
 def _derive(db_path):
@@ -109,14 +195,44 @@ def _derive(db_path):
     limits = (SharedRuleLimits(**json.loads(raw_limits[0]))
               if raw_limits else DEFAULT_SHARED_RULE_LIMITS)
 
-    chain, cur = [], head_hash
-    while cur in blocks:
-        chain.append(blocks[cur])
-        if int(blocks[cur]["header"]["block_number"]) == 0:
+    # Authoritative walk: start at the committed canonical head and
+    # follow previous_hash to genesis. A referenced block that is
+    # absent is a coverage gap named by its hash, never a silently
+    # truncated chain.
+    if head_hash not in blocks:
+        raise _Refused(
+            "missing_coverage",
+            f"canonical head {head_hash} is not in the block store",
+            {"missing_coverage": [{"block_hash": head_hash,
+                                    "role": "canonical_head"}]})
+    chain, cur, seen = [], head_hash, set()
+    while True:
+        if cur in seen:
+            raise _Refused(
+                "authoritative_mismatch",
+                f"canonical chain cycles at block {cur}",
+                {"mismatch": {"block_hash": cur, "check": "cycle"}})
+        seen.add(cur)
+        block = blocks[cur]
+        chain.append(block)
+        if int(block["header"]["block_number"]) == 0:
             break
-        cur = blocks[cur]["header"]["previous_hash"]
+        parent = block["header"]["previous_hash"]
+        if parent not in blocks:
+            raise _Refused(
+                "missing_coverage",
+                f"parent {parent} of block {cur} at height "
+                f"{block['header']['block_number']} is not in the "
+                "block store",
+                {"missing_coverage": [{
+                    "block_hash": parent, "role": "parent",
+                    "referenced_by": cur,
+                    "expected_height":
+                        int(block["header"]["block_number"]) - 1}]})
+        cur = parent
     chain.reverse()
     height = int(chain[-1]["header"]["block_number"])
+    _verify_authoritative(chain, head_hash)
     if height > 0 and not rows:
         raise _Refused(
             "journal_empty",
@@ -148,10 +264,12 @@ def _derive(db_path):
             if not isinstance(text, str) or not text.strip():
                 continue
             text = text.strip()
-            row = {"height": h, "block_hash": block["block_hash"][:16],
+            builder = str(block["header"].get("proposer_pubkey") or "")
+            row = {"height": h, "block_hash": block["block_hash"],
                    "tx_index": idx,
                    "tx_id": tx_ids[idx] if idx < len(tx_ids) else None,
-                   "sender": tx.get("sender_pubkey"), "rule_text": text}
+                   "sender": tx.get("sender_pubkey"), "rule_text": text,
+                   "_builder": builder}
             match = next((j for j in range(rev_i, len(revisions))
                           if revisions[j].rule_text == text), None)
             if match is not None:
@@ -161,6 +279,9 @@ def _derive(db_path):
                 row.update(status="accepted", reason=None,
                            journal_seq=entry.seq, outcome=entry.outcome,
                            clause_id=f"j{entry.seq}")
+                row["_prov"] = ("journal_revision",
+                                entry.outcome or "accepted",
+                                None, "not_recorded")
                 if counts_toward_shared_budget(text):
                     shape = shape_of(text)
                     count += 1
@@ -176,11 +297,45 @@ def _derive(db_path):
                 row.update(status="failed", reason=reason,
                            journal_seq=None, outcome=None,
                            clause_id=f"h{h}tx{idx}")
+                # Rejected in the block body at apply: the outcome is
+                # recorded here as rejected_in_block; the reason is
+                # re-derived with main's own screen, or honestly
+                # not_recorded when that screen does not refuse it.
+                row["_prov"] = (
+                    "block_body_no_journal_revision",
+                    "rejected_in_block",
+                    reason if reason != "not_recorded" else None,
+                    "rederived_budget_screen"
+                    if reason != "not_recorded" else "not_recorded")
+            source, outcome, reason, reason_source = row.pop("_prov")
+            builder = row.pop("_builder")
+            row["provenance"] = {
+                "outcome": outcome,
+                "outcome_source": source,
+                "reason": reason,
+                "reason_source": reason_source,
+                "journal_seq": row["journal_seq"],
+                "in_block": True,
+                "builder": builder,
+                "builder_basis": "header_proposer_consensus_proof",
+                # Foreign = the signed block builder is not the
+                # clause sender; stated, not inferred from locality
+                # (this read does not know the node's own key).
+                "foreign_builder": bool(builder)
+                and builder != row["sender"],
+            }
             outcomes.append(row)
     system_revisions += len(revisions) - rev_i
     return {"head_hash": head_hash, "height": height,
             "journal_rows": len(rows),
             "system_revisions": system_revisions,
+            "blocks": [{"height": int(b["header"]["block_number"]),
+                        "block_hash": b["block_hash"],
+                        "state_hash": str(
+                            b["header"].get("state_hash") or ""),
+                        "builder": str(
+                            b["header"].get("proposer_pubkey") or "")}
+                       for b in chain],
             "outcomes": outcomes}
 
 
@@ -646,21 +801,164 @@ def _label_effects(context):
     return labels
 
 
-def _effects(db_path, record, height):
-    key = (db_path, record["head_hash"], height)
-    with _effect_lock:
-        hit = _effect_cache.get(key)
-        if hit is not None:
-            return hit[0], True, hit[1]
+# --- Presence ------------------------------------------------------------
+# Coverage root over exactly the outcome rows in the answer. A leaf
+# binds the row's identity and provenance; the proof is plain Merkle
+# inclusion (odd level repeats its last node, as block.py's own
+# merkle does), recomputable from the answer fields alone. An empty
+# answer set has the defined empty root below, leaf_count 0 -- stated,
+# not a missing root.
+
+_LEAF_FIELDS = ("clause_id", "height", "block_hash", "tx_index",
+                "tx_id", "sender", "status", "reason", "outcome",
+                "journal_seq")
+_EMPTY_ROOT = hashlib.sha256(b"getaccountrules:empty-coverage").hexdigest()
+
+
+def _leaf_hash(row):
+    payload = {k: row.get(k) for k in _LEAF_FIELDS}
+    payload["rule_text_sha256"] = hashlib.sha256(
+        (row.get("rule_text") or "").encode()).hexdigest()
+    prov = row.get("provenance") or {}
+    payload["provenance"] = {
+        k: prov.get(k) for k in
+        ("outcome", "outcome_source", "reason", "reason_source",
+         "builder", "foreign_builder")}
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _presence(rows):
+    """(root, per-row inclusion proofs) for `rows` in answer order."""
+    leaves = [_leaf_hash(r) for r in rows]
+    if not leaves:
+        return _EMPTY_ROOT, []
+    levels = [leaves]
+    while len(levels[-1]) > 1:
+        level = levels[-1]
+        nxt = []
+        for i in range(0, len(level), 2):
+            left = level[i]
+            right = level[i + 1] if i + 1 < len(level) else left
+            nxt.append(hashlib.sha256(
+                bytes.fromhex(left) + bytes.fromhex(right)).hexdigest())
+        levels.append(nxt)
+    proofs = []
+    for idx in range(len(leaves)):
+        steps, pos = [], idx
+        for level in levels[:-1]:
+            if pos % 2 == 0:
+                sib = level[pos + 1] if pos + 1 < len(level) else level[pos]
+                steps.append({"sibling": sib, "side": "right"})
+            else:
+                steps.append({"sibling": level[pos - 1], "side": "left"})
+            pos //= 2
+        proofs.append({"leaf_index": idx, "leaf_hash": leaves[idx],
+                       "proof": steps})
+    return levels[-1][0], proofs
+
+
+def verify_presence(row, presence, root):
+    """Reader-side check, exported for tests/clients: recompute the
+    leaf from the row and fold the proof to the coverage root."""
+    if presence is None or _leaf_hash(row) != presence.get("leaf_hash"):
+        return False
+    cur = presence["leaf_hash"]
+    for step in presence.get("proof") or []:
+        sib = step["sibling"]
+        pair = (sib + cur) if step["side"] == "left" else (cur + sib)
+        cur = hashlib.sha256(bytes.fromhex(pair)).hexdigest()
+    return cur == root
+
+
+# --- Async effect labels ---------------------------------------------------
+# The witness search is the expensive part (seconds cold, measured in
+# the effect lane); the read budget is 57.4 ms. So labeling runs on a
+# background thread, serialized, and the synchronous answer carries
+# either the cached full label for (block_hash, unit_id) or an honest
+# `pending` label -- never a guessed status, never a wait.
+
+
+def _pending_effect(row):
+    return {"status": "pending",
+            "basis": "async_labeling_pending",
+            "witness": None,
+            "output_streams": None,
+            "partial_replacement_candidate": None,
+            "replacement_scope": None,
+            "replacements": None,
+            "search": {"candidate_assignments": None,
+                       "candidate_cap": CANDIDATE_CAP,
+                       "exhaustive": False, "domain_size": None,
+                       "assignments_checked": None}}
+
+
+def _run_effect_job(block_hash, context):
+    with _effect_compute_lock:
         t0 = time.perf_counter()
+        try:
+            labels = _label_effects(context)
+        except Exception:
+            logger.exception("async effect labeling failed for %s",
+                             block_hash[:16])
+            labels = {}
+        cold_ms = round((time.perf_counter() - t0) * 1000, 3)
+        with _effect_lock:
+            for unit_id, label in labels.items():
+                _effect_unit_cache[(block_hash, unit_id)] = label
+            while len(_effect_unit_cache) > _EFFECT_UNIT_CAP:
+                _effect_unit_cache.pop(next(iter(_effect_unit_cache)))
+            _effect_cold_ms[block_hash] = cold_ms
+            _effect_jobs.pop(block_hash, None)
+
+
+def _effects_async(record, height, unit_ids):
+    """Labels for `unit_ids` at `height`, without waiting: cached
+    full labels where present, `pending` elsewhere, and a background
+    job started if any unit is missing. Returns (labels, info)."""
+    block = record["blocks"][height]
+    block_hash = block["block_hash"]
+    with _effect_lock:
+        labels = {u: _effect_unit_cache.get((block_hash, u))
+                  for u in unit_ids}
+        cold_ms = _effect_cold_ms.get(block_hash)
+        job_running = block_hash in _effect_jobs
+    missing = [u for u, v in labels.items() if v is None]
+    if missing and not job_running:
         context = [r for r in record["outcomes"]
                    if r["status"] == "accepted" and r["height"] <= height]
-        labels = _label_effects(context)
-        cold_ms = round((time.perf_counter() - t0) * 1000, 3)
-        _effect_cache[key] = (labels, cold_ms)
-        while len(_effect_cache) > 16:
-            _effect_cache.pop(next(iter(_effect_cache)))
-        return labels, False, cold_ms
+        thread = threading.Thread(
+            target=_run_effect_job, args=(block_hash, context),
+            name=f"effect-labels-{block_hash[:12]}", daemon=True)
+        with _effect_lock:
+            if block_hash not in _effect_jobs:
+                _effect_jobs[block_hash] = thread
+                thread.start()
+    ready = len(unit_ids) - len(missing)
+    info = {"mode": "async_cached",
+            "cache_key": "(block_hash,unit_id)",
+            "block_hash": block_hash,
+            "cached": not missing,
+            "ready": ready,
+            "pending": len(missing),
+            "cold_ms": cold_ms,
+            "candidate_cap": CANDIDATE_CAP,
+            "exhaustive_cap": EXHAUSTIVE_CAP}
+    return labels, info
+
+
+def _wait_effects(timeout=120.0):
+    """Test/client helper: join background labeling jobs."""
+    deadline = time.perf_counter() + timeout
+    while True:
+        with _effect_lock:
+            threads = list(_effect_jobs.values())
+        if not threads:
+            return True
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.perf_counter()))
+        if time.perf_counter() >= deadline:
+            return False
 
 
 def execute(raw_command: str, container):
@@ -685,8 +983,10 @@ def execute(raw_command: str, container):
     try:
         record, cached = _record(config.STRING_DB_PATH)
     except _Refused as exc:
+        # Fail-closed: a labelled refusal, named gaps/mismatch, and
+        # no clauses -- never partial data under a bad head.
         return api_response.success_response("getaccountrules", {
-            "status": exc.label, "detail": exc.detail})
+            "status": exc.label, "detail": exc.detail, **exc.extra})
     except Exception as exc:
         logger.exception("getaccountrules failed for %s", address)
         return api_response.error_response(
@@ -702,17 +1002,23 @@ def execute(raw_command: str, container):
     mine = [r for r in record["outcomes"]
             if r["sender"] == address and r["height"] <= height]
     known = any(r["sender"] == address for r in record["outcomes"])
-    if any(r["status"] == "accepted" for r in mine):
-        labels, effect_cached, effect_cold_ms = _effects(
-            config.STRING_DB_PATH, record, height)
-    else:
-        labels, effect_cached, effect_cold_ms = {}, True, 0.0
+    unit_ids = [r["clause_id"] for r in mine if r["status"] == "accepted"]
+    labels, effect_info = _effects_async(record, height, unit_ids)
+    root, proofs = _presence(mine)
+    proof_by_id = {r["clause_id"]: p for r, p in zip(mine, proofs)}
 
     def attach(row):
         out = dict(row)
-        # A failed-at-apply clause never earns an effect label.
-        out["effect"] = (labels.get(row["clause_id"])
-                         if row["status"] == "accepted" else None)
+        # A failed-at-apply clause never earns an effect label; an
+        # accepted clause whose async label is not computed yet
+        # answers pending, labelled as such -- the synchronous read
+        # never waits for the witness search.
+        if row["status"] != "accepted":
+            out["effect"] = None
+        else:
+            out["effect"] = labels.get(row["clause_id"]) \
+                or _pending_effect(row)
+        out["presence"] = proof_by_id[row["clause_id"]]
         return out
 
     clauses = [attach(r) for r in mine if r["status"] == "accepted"]
@@ -722,6 +1028,8 @@ def execute(raw_command: str, container):
         return api_response.success_response("getaccountrules", {
             "status": "deadline_exceeded", "height": height,
             "budget_ms": BUDGET_MS})
+    block = record["blocks"][height]
+    head_block = record["blocks"][-1]
     return api_response.success_response("getaccountrules", {
         "status": "ok",
         "address": address,
@@ -731,11 +1039,30 @@ def execute(raw_command: str, container):
         "record_head": record["head_hash"][:16],
         "journal_rows": record["journal_rows"],
         "system_revisions": record["system_revisions"],
-        "cached": cached and effect_cached,
-        "effect_labeling": {"cached": effect_cached,
-                            "cold_ms": effect_cold_ms,
-                            "candidate_cap": CANDIDATE_CAP,
-                            "exhaustive_cap": EXHAUSTIVE_CAP},
+        "cached": cached and effect_info["cached"],
+        "effect_labeling": effect_info,
+        "authoritative": {
+            "verified": True,
+            "head_hash": record["head_hash"],
+            "head_height": record["height"],
+            "head_state_hash": head_block["state_hash"],
+            "height_block_hash": block["block_hash"],
+            "height_state_hash": block["state_hash"],
+            "checks": ["block_hash_recomputed", "parent_linkage",
+                       "height_sequence", "tx_merkle_root",
+                       "header_state_hash_present",
+                       "consensus_proof_head_and_rule_blocks",
+                       "journal_hash_chain"],
+        },
+        "presence": {
+            "coverage_root": root,
+            "leaf_count": len(mine),
+            "leaf_fields": list(_LEAF_FIELDS)
+            + ["rule_text_sha256", "provenance"],
+            "covered_heights": [0, height],
+            "covered_head_block_hash": block["block_hash"],
+            "missing_coverage": [],
+        },
         "elapsed_ms": round(elapsed_ms, 3),
         "clauses": clauses,
         "outcomes": mine,

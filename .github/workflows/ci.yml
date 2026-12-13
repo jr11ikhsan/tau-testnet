@@ -123,5 +123,6 @@ jobs:
           tests/test_promotion_b02_native.py
           tests/test_rpc_b02_native.py
           tests/test_efek_b02_native.py
+          tests/test_provenance_b02_native.py
           -p no:asyncio -v
           "

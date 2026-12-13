@@ -194,14 +194,18 @@ def _rules(node, who, height=None):
     cmd = f"getaccountrules {PUB[who]}"
     if height is not None:
         cmd += f" {height}"
-    for attempt in range(5):
+    for attempt in range(120):
         res = node.rpc(cmd)
         assert res.get("status") == "ok", res
-        if res["data"].get("status") != "deadline_exceeded":
-            return res["data"]
+        data = res["data"]
+        pending = data.get("effect_labeling", {}).get("pending", 0)
+        if data.get("status") != "deadline_exceeded" and not pending:
+            return data
         RETRIES.append(cmd)
-        _log(f"RULES cold deadline_exceeded attempt={attempt} cmd={cmd}")
-    raise AssertionError(f"getaccountrules stayed deadline_exceeded: {cmd}")
+        _log(f"RULES async wait attempt={attempt} cmd={cmd} "
+             f"status={data.get('status')} pending={pending}")
+        time.sleep(0.5)
+    raise AssertionError(f"getaccountrules stayed pending/deadline: {cmd}")
 
 
 def _by_text(answer):
@@ -389,13 +393,16 @@ def test_01_effect_labels_over_production_rpc(base):
         try:
             config_mod.STRING_DB_PATH = d_db
             gar._cache.clear()
-            gar._effect_cache.clear()
+            gar._effect_unit_cache.clear()
             gar.BUDGET_MS = -1.0
             res = json.loads(gar.execute(
                 f"getaccountrules {PUB['carol']}", None))
             assert res["data"]["status"] == "deadline_exceeded", res
             assert "clauses" not in res["data"]
             gar.BUDGET_MS = saved_budget
+            # Async labels: the read after a forced deadline may
+            # answer pending; after the background job it is cached.
+            assert gar._wait_effects(timeout=300)
             res = json.loads(gar.execute(
                 f"getaccountrules {PUB['carol']}", None))
             assert res["data"]["status"] == "ok", res
@@ -414,7 +421,7 @@ def test_01_effect_labels_over_production_rpc(base):
             conn.close()
             config_mod.STRING_DB_PATH = corrupt
             gar._cache.clear()
-            gar._effect_cache.clear()
+            gar._effect_unit_cache.clear()
             res = json.loads(gar.execute(
                 f"getaccountrules {PUB['carol']}", None))
             _log(f"HOSTILE deadline=deadline_exceeded corrupt={res['data']}")
@@ -425,7 +432,7 @@ def test_01_effect_labels_over_production_rpc(base):
             config_mod.STRING_DB_PATH = saved_path
             gar.BUDGET_MS = saved_budget
             gar._cache.clear()
-            gar._effect_cache.clear()
+            gar._effect_unit_cache.clear()
     finally:
         for node in (a, b, d):
             if node is not None:

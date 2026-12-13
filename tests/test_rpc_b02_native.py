@@ -143,16 +143,19 @@ def _rules(node, who, height=None):
     cmd = f"getaccountrules {PUB[who]}"
     if height is not None:
         cmd += f" {height}"
-    # Effect labels are computed once per (head, height); a cold
-    # computation past the budget answers deadline_exceeded with no
-    # partial data, and the retry reads warm from cache.
-    for attempt in range(5):
+    # Effect labels are async cached per (block_hash, unit_id); a
+    # cold read answers pending inside the budget, poll for full.
+    for attempt in range(120):
         res = node.rpc(cmd)
         assert res.get("status") == "ok", res
-        if res["data"].get("status") != "deadline_exceeded":
-            return res["data"]
-        _log(f"RULES cold deadline_exceeded attempt={attempt} cmd={cmd}")
-    raise AssertionError(f"getaccountrules stayed deadline_exceeded: {cmd}")
+        data = res["data"]
+        pending = data.get("effect_labeling", {}).get("pending", 0)
+        if data.get("status") != "deadline_exceeded" and not pending:
+            return data
+        _log(f"RULES async wait attempt={attempt} cmd={cmd} "
+             f"status={data.get('status')} pending={pending}")
+        time.sleep(0.5)
+    raise AssertionError(f"getaccountrules stayed pending/deadline: {cmd}")
 
 
 @pytest.fixture(scope="module")
@@ -312,7 +315,7 @@ def test_01_getaccountrules_over_production_rpc(base):
             conn.close()
             config_mod.STRING_DB_PATH = corrupt
             gar._cache.clear()
-            gar._effect_cache.clear()
+            gar._effect_unit_cache.clear()
             res = json.loads(gar.execute(f"getaccountrules {PUB['carol']}", None))
             _log(f"HOSTILE deadline=deadline_exceeded corrupt={res['data']}")
             assert res["data"]["status"] in (
@@ -321,7 +324,7 @@ def test_01_getaccountrules_over_production_rpc(base):
             config_mod.STRING_DB_PATH = saved_path
             gar.BUDGET_MS = saved_budget
             gar._cache.clear()
-            gar._effect_cache.clear()
+            gar._effect_unit_cache.clear()
     finally:
         for node in (a, b, d, e):
             if node is not None:
