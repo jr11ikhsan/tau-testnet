@@ -45,6 +45,10 @@ class TokenBucket:
         self._refill(now)
         self._tokens -= amount
 
+    def balance(self, now: float) -> float:
+        self._refill(now)
+        return self._tokens
+
 
 class KeyedBuckets:
     """One TokenBucket for each key, behind one lock.
@@ -59,6 +63,7 @@ class KeyedBuckets:
         self.max_keys = max_keys
         self.clock = clock
         self._buckets: "OrderedDict[str, TokenBucket]" = OrderedDict()
+        self._inflight: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def _bucket(self, key: str, now: float) -> TokenBucket:
@@ -83,9 +88,39 @@ class KeyedBuckets:
             now = self.clock()
             self._bucket(key, now).charge(amount, now)
 
+    def reserve(self, key: str, amount: float) -> bool:
+        """Atomically hold `amount` of in-flight work for `key`.
+
+        Copies judged at the same time each do the work, so an
+        admit check that takes nothing lets every concurrent copy
+        through before the first charge lands. A reservation counts
+        against the balance until settle, so concurrent copies meet
+        the same bound serial copies do.
+        """
+        with self._lock:
+            now = self.clock()
+            if self._bucket(key, now).balance(now) - \
+                    self._inflight.get(key, 0.0) <= 0:
+                return False
+            self._inflight[key] = self._inflight.get(key, 0.0) + amount
+            return True
+
+    def settle(self, key: str, reserved: float, actual: float) -> None:
+        """Release a reservation and charge the actual elapsed work."""
+        with self._lock:
+            now = self.clock()
+            left = self._inflight.get(key, 0.0) - reserved
+            if left > 0:
+                self._inflight[key] = left
+            else:
+                self._inflight.pop(key, None)
+            if actual:
+                self._bucket(key, now).charge(actual, now)
+
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._inflight.clear()
 
     def __contains__(self, key: str) -> bool:
         with self._lock:
@@ -110,6 +145,7 @@ class SharedBucket:
         self.refill_per_second = refill_per_second
         self.clock = clock
         self._bucket = TokenBucket(capacity, refill_per_second, clock())
+        self._inflight = 0.0
         self._lock = threading.Lock()
 
     def admit(self) -> bool:
@@ -121,7 +157,23 @@ class SharedBucket:
         with self._lock:
             self._bucket.charge(amount, self.clock())
 
+    def reserve(self, amount: float) -> bool:
+        """Atomically hold `amount` of in-flight work, all keys together."""
+        with self._lock:
+            if self._bucket.balance(self.clock()) - self._inflight <= 0:
+                return False
+            self._inflight += amount
+            return True
+
+    def settle(self, reserved: float, actual: float) -> None:
+        """Release a reservation and charge the actual elapsed work."""
+        with self._lock:
+            self._inflight = max(0.0, self._inflight - reserved)
+            if actual:
+                self._bucket.charge(actual, self.clock())
+
     def clear(self) -> None:
         with self._lock:
             self._bucket = TokenBucket(self.capacity,
                                        self.refill_per_second, self.clock())
+            self._inflight = 0.0

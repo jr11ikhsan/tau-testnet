@@ -97,6 +97,19 @@ _GATE_AGGREGATE_SLOT_SECONDS_BURST = 1.0
 _gate_aggregate_bucket = SharedBucket(_GATE_AGGREGATE_SLOT_SECONDS_BURST,
                                       _GATE_AGGREGATE_SLOT_SECONDS_PER_SEC)
 
+# Copies of one transaction judged at the same time each do the work.
+# An admit check that takes nothing lets every concurrent copy through
+# before the first charge lands, so the bound serial copies meet is not
+# the bound concurrent copies meet. Admission therefore reserves the
+# widest ceilinged refusal measured above (40 evaluations at 9.13 ms)
+# atomically in both buckets before any evaluation, and settles the
+# actual elapsed time afterwards. A copy that cannot reserve is refused
+# before the gate, labelled retryable, at zero evaluations. The
+# trade-off is stated plainly: a balance below one reservation refuses
+# even work that would have cost less, and work costing more than the
+# reservation is still charged in full at settle.
+_ADMISSION_RESERVE_SLOT_SECONDS = 0.365
+
 
 def reset_estimate_limits() -> None:
     _estimate_buckets.clear()
@@ -628,7 +641,8 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
     # and the refill restores the share within seconds.
     metered = bool(sender_pubkey) and charge_bucket and \
         sender_policy.gate_applies(tip_view.clause_for, recipient_pubkey)
-    if metered and not _estimate_buckets.admit(sender_pubkey):
+    if metered and not _estimate_buckets.reserve(
+            sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS):
         return _qt_err(
             "ADMISSION_RATE_LIMITED",
             "This sender used its share of admission evaluation on this "
@@ -636,7 +650,10 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
             transfer_index=transfer_index,
             retryable=True,
         )
-    if metered and not _gate_aggregate_bucket.admit():
+    if metered and not _gate_aggregate_bucket.reserve(
+            _ADMISSION_RESERVE_SLOT_SECONDS):
+        _estimate_buckets.settle(
+            sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, 0.0)
         return _qt_err(
             "ADMISSION_RATE_LIMITED",
             "This node used its share of admission evaluation for "
@@ -654,13 +671,19 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
     except BaseException:
         if gate_started is not None:
             elapsed = _estimate_buckets.clock() - gate_started
-            _estimate_buckets.charge(sender_pubkey, elapsed)
-            _gate_aggregate_bucket.charge(elapsed)
+            _estimate_buckets.settle(
+                sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
+            _gate_aggregate_bucket.settle(
+                _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
         raise
-    if gate_started is not None and blocked:
-        elapsed = _estimate_buckets.clock() - gate_started
-        _estimate_buckets.charge(sender_pubkey, elapsed)
-        _gate_aggregate_bucket.charge(elapsed)
+    if gate_started is not None:
+        # Only a refusal is charged; an admitted payment pays its fee.
+        # The reservation is released either way.
+        elapsed = (_estimate_buckets.clock() - gate_started) if blocked else 0.0
+        _estimate_buckets.settle(
+            sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
+        _gate_aggregate_bucket.settle(
+            _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
     if not blocked:
         return None
     if info.get("reason") in (
@@ -1221,7 +1244,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         precheck = lambda: _funds_refusal(sender_pubkey, transfer_sum, f"transfers {transfer_sum}")
     estimate_started = None
     if estimate:
-        if not _estimate_buckets.admit(sender_pubkey):
+        if not _estimate_buckets.reserve(
+                sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS):
             return _estimate_busy("This sender used its share of fee estimates; please retry.")
         # Estimates (checktx estimate takes this same path) charge the
         # shared aggregate bucket as well as the sender's own: the
@@ -1230,7 +1254,10 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         # to bound for refusal gate work. The whole elapsed estimate
         # time is charged to both in the finally below, so spreading
         # estimates over fresh keys meets the same aggregate bound.
-        if not _gate_aggregate_bucket.admit():
+        if not _gate_aggregate_bucket.reserve(
+                _ADMISSION_RESERVE_SLOT_SECONDS):
+            _estimate_buckets.settle(
+                sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, 0.0)
             return _estimate_busy(
                 "This node used its share of admission evaluation; "
                 "please retry.")
@@ -1891,6 +1918,11 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
     except tau_admission.EstimateBusy as e:
         logger.info("Fee estimate refused: %s", e)
         # The sender did not get the slot, so its retry costs it nothing.
+        if estimate_started is not None:
+            _estimate_buckets.settle(
+                sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, 0.0)
+            _gate_aggregate_bucket.settle(
+                _ADMISSION_RESERVE_SLOT_SECONDS, 0.0)
         estimate_started = None
         return _estimate_busy()
     except tau_admission.AdmissionTimeout as e:
@@ -1916,8 +1948,10 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
         admission_tau.close()
         if estimate_started is not None:
             elapsed = _estimate_buckets.clock() - estimate_started
-            _estimate_buckets.charge(sender_pubkey, elapsed)
-            _gate_aggregate_bucket.charge(elapsed)
+            _estimate_buckets.settle(
+                sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
+            _gate_aggregate_bucket.settle(
+                _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
 
 
 def execute(raw_command: str, container):
