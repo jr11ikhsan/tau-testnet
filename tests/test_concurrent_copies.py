@@ -45,6 +45,7 @@ def env(monkeypatch):
                              clock=lambda: now[0])
     monkeypatch.setattr(sendtx, "_estimate_buckets", buckets)
     monkeypatch.setattr(sendtx, "_gate_aggregate_bucket", aggregate)
+    sendtx._gate_answer_cache.clear()
     ev = MockPolicyEvaluator(pool="admission")
     sender_policy.set_evaluator("admission", ev)
     return now, buckets, aggregate, ev

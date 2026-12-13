@@ -114,6 +114,31 @@ _ADMISSION_RESERVE_SLOT_SECONDS = 0.365
 def reset_estimate_limits() -> None:
     _estimate_buckets.clear()
     _gate_aggregate_bucket.clear()
+    _gate_answer_cache.clear()
+
+
+# A receive question with the same clause and the same facts has the
+# same answer, so admission remembers it: a repeat payment needs no
+# evaluation and no reservation. The key carries the clause body
+# itself and every fact the gate is fed (transfer values, hold,
+# context, condition facts), so a changed clause or a changed fact is
+# a different key and never a stale answer. Admission-only: apply
+# re-judges through sender_policy directly and never reads this.
+# Bounded, oldest forgotten first; losing an entry costs an
+# evaluation, never a different verdict.
+import threading as _threading
+from collections import OrderedDict as _OrderedDict
+
+_GATE_ANSWER_CACHE_MAX = 4096
+_gate_answer_cache = _OrderedDict()
+_gate_answer_cache_lock = _threading.Lock()
+
+
+def _gate_cache_key(body, recipient_pubkey, values, hold, context, facts):
+    return (body, recipient_pubkey,
+            tuple(sorted((values or {}).items())),
+            hold, context,
+            tuple(sorted((facts or {}).items())))
 
 
 def _qt_ok(tx_hash: str, message: str = "Transaction queued.", **extra) -> dict:
@@ -641,6 +666,22 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
     # and the refill restores the share within seconds.
     metered = bool(sender_pubkey) and charge_bucket and \
         sender_policy.gate_applies(tip_view.clause_for, recipient_pubkey)
+    cache_key = None
+    if sender_policy.gate_applies(tip_view.clause_for, recipient_pubkey):
+        body = tip_view.clause_for(
+            recipient_pubkey, tau_defs.USER_POLICY_STREAM_INDEX)
+        cache_key = _gate_cache_key(
+            body, recipient_pubkey, values, hold, context, facts)
+        with _gate_answer_cache_lock:
+            hit = _gate_answer_cache.get(cache_key)
+            if hit is not None:
+                _gate_answer_cache.move_to_end(cache_key)
+        if hit is not None:
+            blocked, info = hit
+            if not blocked:
+                return None
+            return _gate_refusal_envelope(
+                blocked, info, transfer_details, transfer_index)
     if metered and not _estimate_buckets.reserve(
             sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS):
         return _qt_err(
@@ -684,6 +725,16 @@ def _recipient_gate_refusal(tip_view, recipient_pubkey, values, *, hold, context
             sender_pubkey, _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
         _gate_aggregate_bucket.settle(
             _ADMISSION_RESERVE_SLOT_SECONDS, elapsed)
+    if cache_key is not None:
+        with _gate_answer_cache_lock:
+            _gate_answer_cache[cache_key] = (blocked, dict(info) if info else info)
+            while len(_gate_answer_cache) > _GATE_ANSWER_CACHE_MAX:
+                _gate_answer_cache.popitem(last=False)
+    return _gate_refusal_envelope(
+        blocked, info, transfer_details, transfer_index)
+
+
+def _gate_refusal_envelope(blocked, info, transfer_details, transfer_index):
     if not blocked:
         return None
     if info.get("reason") in (

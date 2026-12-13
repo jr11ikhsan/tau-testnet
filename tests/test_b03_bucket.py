@@ -264,6 +264,7 @@ def bucket_env(monkeypatch):
                            sendtx._ESTIMATE_MAX_KEYS,
                            clock=lambda: now[0])
     monkeypatch.setattr(sendtx, "_estimate_buckets", buckets)
+    sendtx._gate_answer_cache.clear()
     ev = MockPolicyEvaluator(pool="admission")
     sender_policy.set_evaluator("admission", ev)
     return now, buckets, ev
@@ -278,7 +279,10 @@ def _admit(env, body, verdict, *, sender=LISTED, recipient=None, hold=700,
         return verdict(inputs)
 
     ev.set_verdict(body, timed)
-    values = {1: "100", 3: "{ #x" + sender + " }:bv[384]"}
+    # A distinct amount each call: these tests pin bucket charging of
+    # distinct questions; identical repeats are the answer cache's lane.
+    _admit.counter = getattr(_admit, "counter", 100) + 1
+    values = {1: str(_admit.counter), 3: "{ #x" + sender + " }:bv[384]"}
     return sendtx._recipient_gate_refusal(
         _Tip(body), recipient or ap.BOB, values, hold=hold,
         context=context, budget=None, transfer_details=("a", "b", 100),

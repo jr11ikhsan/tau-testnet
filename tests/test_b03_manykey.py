@@ -62,6 +62,7 @@ def env(monkeypatch):
                              clock=lambda: now[0])
     monkeypatch.setattr(sendtx, "_estimate_buckets", buckets)
     monkeypatch.setattr(sendtx, "_gate_aggregate_bucket", aggregate)
+    sendtx._gate_answer_cache.clear()
     ev = MockPolicyEvaluator(pool="admission")
     sender_policy.set_evaluator("admission", ev)
     return now, buckets, aggregate, ev
@@ -80,7 +81,8 @@ def _admit(env, body, verdict, *, sender, recipient=None, hold=700,
         return verdict(inputs)
 
     ev.set_verdict(body, timed)
-    values = {1: "100", 3: "{ #x" + sender + " }:bv[384]"}
+    _admit.counter = getattr(_admit, "counter", 100) + 1
+    values = {1: str(_admit.counter), 3: "{ #x" + sender + " }:bv[384]"}
     before = len(ev.verdict_calls)
     refusal = sendtx._recipient_gate_refusal(
         _Tip(body), recipient or ap.BOB, values, hold=hold,
