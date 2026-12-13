@@ -36,11 +36,15 @@ E1 carol o181=7 && o182=9; R alice o181=3 (partial replacement
 candidate for E1, which stays proven through o182); S carol
 i181=5 -> o183=11, then T alice (i181=5 || i181=6) -> o183=11
 (S entailed over the 64-assignment i181 domain, T proven at i181=6);
-U carol i182+i182=24690 -> o184=13 (a witness exists at i182=12345
-but the bounded candidate search does not reach it: unknown, stated
-as bounded, not inactive); V carol o185=17 then W alice o185=19
+U carol i182+i182=24690 -> o184=13, later overwritten on o184 by an
+unconditional alice clause (a conditional clause alone emits 0 when
+its guard is false, measured in this lane's first CI run, so an
+unknown label needs the overwriter: with and without U the answer
+is o184=15 on every searched assignment, the i182 domain is far
+past the exhaustive cap, so U is unknown with the bound stated, not
+inactive); V carol o185=17 then W alice o185=19
 (total replacement candidate; V's formula is false under the rest,
-so V is unknown, not entailed and not replaced); three dana fillers
+so V is unknown, not entailed and not replaced); two dana fillers
 to the shared budget of 10; F carol o189=27 admitted at count 9 on B
 and failed at apply on the variant tip ingested by fresh D, where
 its row carries no effect label at all. Historical heights, warm
@@ -122,10 +126,10 @@ U = ("always ( (i182[t]:bv[24] + i182[t]:bv[24] = "
      f"({_eq(184, 13)}) ).")
 V = f"always ( {_eq(185, 17)} )."
 W = f"always ( {_eq(185, 19)} )."
+OW = f"always ( {_eq(184, 15)} )."
 SENDERS = ["carol", "alice", "carol", "alice", "carol",
-           "carol", "alice", "dana", "dana", "dana"]
-GOOD = [E1, R, S, T, U, V, W,
-        f"always ( {_eq(186, 21)} ).",
+           "carol", "alice", "alice", "dana", "dana"]
+GOOD = [E1, R, S, T, U, V, W, OW,
         f"always ( {_eq(187, 23)} ).",
         f"always ( {_eq(188, 25)} )."]
 F = f"always ( {_eq(189, 27)} )."
@@ -256,7 +260,7 @@ def test_01_effect_labels_over_production_rpc(base):
         carol_by = _by_text(carol)
         alice_by = _by_text(alice)
         assert set(carol_by) == {E1, S, U, V}
-        assert set(alice_by) == {R, T, W}
+        assert set(alice_by) == {R, T, W, OW}
 
         # E1: partial replacement candidate (R took o181), still
         # proven effective through the surviving o182 witness.
@@ -287,8 +291,9 @@ def test_01_effect_labels_over_production_rpc(base):
             "clause_id": alice_by[T]["clause_id"],
             "shared_output_streams": [183]}]
 
-        # U: bounded search does not reach i182=12345; unknown, with
-        # the bound stated, never inactive/replaced.
+        # U: overwritten on o184 by OW, i182 domain past the
+        # exhaustive cap; bounded search finds no witness, unknown
+        # with the bound stated, never inactive/replaced.
         u_eff = carol_by[U]["effect"]
         assert u_eff["status"] == "present_effect_unknown", u_eff
         assert u_eff["basis"] == "bounded_search_no_witness"
@@ -296,7 +301,11 @@ def test_01_effect_labels_over_production_rpc(base):
         assert u_eff["search"]["assignments_checked"] == \
             u_eff["search"]["candidate_assignments"] <= 24
         assert u_eff["search"]["exhaustive"] is False
-        assert u_eff["partial_replacement_candidate"] is False
+        assert u_eff["partial_replacement_candidate"] is True
+        assert u_eff["replacement_scope"] == "total"
+        assert u_eff["replacements"] == [{
+            "clause_id": alice_by[OW]["clause_id"],
+            "shared_output_streams": [184]}]
 
         # V: total replacement candidate, formula false under the
         # rest, so unknown -- not entailed, not replaced.
@@ -313,7 +322,7 @@ def test_01_effect_labels_over_production_rpc(base):
             "shared_output_streams": [185]}]
 
         # Alice's clauses are each proven, T at i181=6 exactly.
-        for text in (R, T, W):
+        for text in (R, T, W, OW):
             eff = alice_by[text]["effect"]
             assert eff["status"] == "proven_effective", (text, eff)
             assert eff["witness"]["with_clause"] != \
@@ -460,7 +469,8 @@ def test_02_labeling_units_reversed_duplicate_cap_scale():
         f"(i{201 + i}[t]:bv[8] = {{ {c} }}:bv[8])"
         for i, c in enumerate((41, 43, 47, 53, 59, 61, 67, 71)))
     many = f"always ( ({guards}) -> ({_eq(230, 1)}) )."
-    labels = gar._label_effects(_context([many]))
+    over = f"always ( {_eq(230, 3)} )."
+    labels = gar._label_effects(_context([many, over]))
     _log(f"MANY-INPUT effect={labels['c0']}")
     assert labels["c0"]["status"] == "present_effect_unknown"
     assert labels["c0"]["search"]["candidate_assignments"] == \
@@ -468,6 +478,8 @@ def test_02_labeling_units_reversed_duplicate_cap_scale():
     assert labels["c0"]["search"]["assignments_checked"] == \
         gar.CANDIDATE_CAP
     assert labels["c0"]["search"]["domain_size"] is None
+    assert labels["c0"]["partial_replacement_candidate"] is True
+    assert labels["c1"]["status"] == "proven_effective"
 
     # Scale: labeling cost by clause count. 20 is past the shared
     # budget of 10 -- synthetic scale for the labeling function only,
