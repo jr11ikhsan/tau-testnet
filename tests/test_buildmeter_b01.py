@@ -57,6 +57,14 @@ text or tests copied:
 Ordering is oldest first, then a parent-hash tiebreak -- never the
 declared cost, so lying small buys no rank and fresh churn cannot
 starve a deferred honest item.
+
+Queue stability is measured, not assumed: at or below the served
+arrival rate the backlog drains and stays bounded; above it the
+backlog grows linearly no matter the ceiling -- no ceiling creates
+capacity -- so an explicit admission bound labels excess arrivals
+QUEUE_FULL at zero meter and caps pending by construction, instead of
+deferring without bound. Mid-build abort likewise bounds the work
+wasted on one expensive text by the ceiling, not by its full build.
 """
 from __future__ import annotations
 
@@ -372,8 +380,15 @@ class BuildMeterQueue:
     to exceed the whole ceiling is labelled forever and refused at zero
     meter on any retry, under any id."""
 
-    def __init__(self, ceiling=CEILING):
+    def __init__(self, ceiling=CEILING, max_pending=None):
         self.ceiling = ceiling
+        # Optional admission bound: pending never exceeds this, excess
+        # arrivals are labelled QUEUE_FULL at submit (zero meter)
+        # instead of deferring without bound. No ceiling creates
+        # capacity; above the served rate the honest choices are
+        # explicit rejection or unbounded backlog, and this makes the
+        # choice visible and bounded.
+        self.max_pending = max_pending
         self.pending = {}
         self.published = {}
         self.rejected = {}
@@ -395,6 +410,9 @@ class BuildMeterQueue:
                 if book is self.rejected:
                     return known[0]        # same label, zero meter
                 return "DUPLICATE"
+        if (self.max_pending is not None
+                and len(self.pending) >= self.max_pending):
+            return "QUEUE_FULL"
         if digest in self.proven_over:
             # Proven over in an earlier block: labelled before it can
             # burn another ceiling, zero meter.
@@ -423,6 +441,15 @@ class BuildMeterQueue:
         detail = {}
         for bid in order:
             item = self.pending[bid]
+            if item["digest"] in self.proven_over:
+                # Proven over by an identical text earlier: label at
+                # zero meter before it can burn any ceiling.
+                label = self.proven_over[item["digest"]]
+                self.rejected[bid] = (label, item["digest"])
+                del self.pending[bid]
+                detail[bid] = {"verdict": label, "build": 0,
+                               "eval": 0, "phase": None}
+                continue
             if meter.remaining == 0:
                 detail[bid] = {"verdict": "DEFERRED_RETRYABLE",
                                "build": 0, "eval": 0, "phase": None}
@@ -929,3 +956,145 @@ def test_restricted_fragments_bounded_by_construction():
          f"{builds[7]} (1.87x), k=10 builds 3132, k=12 exceeds the "
          f"whole 8000 ceiling -- inside a fragment the bound is by "
          f"construction, outside it only build ticks bind")
+
+
+# --------------------------------- 8. queue stability, admission bound
+def test_queue_stability_and_admission_bound():
+    """Flat ceiling per block is not enough: arrivals vs drain decides
+    whether the deferred queue is stable. Service here is 8 texts of
+    combined 998 per block (7,984 ticks; a 9th starts into the
+    remaining 16 and aborts). Measured over many blocks at stated
+    arrival rates, plus the admission bound for the over-capacity
+    case. No ceiling creates capacity, stated plainly."""
+    item = flat_item(249)          # build 749 + eval 249 = 998
+
+    # Below capacity: 6 arrivals/block for 50 blocks. Backlog after
+    # every block is zero, meter flat, everything publishes once.
+    q = BuildMeterQueue()
+    max_backlog = 0
+    for block in range(50):
+        for i in range(6):
+            assert q.submit(f"a{block}-{i}", "owner", 1,
+                            item) == "QUEUED"
+        r = q.process_block("parent-a", period=block)
+        assert r["meter_used"] == 6 * 998
+        max_backlog = max(max_backlog, len(q.pending))
+    assert max_backlog == 0 and len(q.published) == 300
+    assert q.balances == {"payee": 300 * PAY}
+
+    # At capacity: 8 arrivals/block for 50 blocks, stable, no abort
+    # waste (no 9th text starts), backlog zero throughout.
+    q = BuildMeterQueue()
+    for block in range(50):
+        for i in range(8):
+            q.submit(f"c{block}-{i}", "owner", 1, item)
+        r = q.process_block("parent-a", period=block)
+        assert r["meter_used"] == 8 * 998
+        assert len(q.pending) == 0
+    assert len(q.published) == 400
+
+    # Burst then below-capacity arrivals: backlog 100 drains by
+    # exactly 2 per block (8 served - 6 arriving) and empties.
+    q = BuildMeterQueue()
+    for i in range(100):
+        q.submit(f"burst{i}", "owner", 1, item)
+    backlogs = []
+    block = 0
+    while q.pending:
+        if block:
+            for i in range(6):
+                q.submit(f"d{block}-{i}", "owner", 1, item)
+        r = q.process_block("parent-a", period=block)
+        assert r["meter_used"] <= CEILING
+        backlogs.append(len(q.pending))
+        block += 1
+        assert block < 200
+    assert backlogs[0] == 92
+    assert all(backlogs[i] - backlogs[i + 1] == 2
+               for i in range(1, 40))
+    assert backlogs[-1] == 0
+
+    # Above capacity, no admission bound: 12 arrivals/block, 8 served,
+    # backlog grows by exactly 4 per block -- queue-unstable, and no
+    # ceiling value changes that arithmetic; it only changes how much
+    # work each block does. Stated, not hidden.
+    q = BuildMeterQueue()
+    for block in range(25):
+        for i in range(12):
+            q.submit(f"o{block}-{i}", "owner", 1, item)
+        r = q.process_block("parent-a", period=block)
+        assert r["meter_used"] == CEILING
+        assert len(q.pending) == 4 * (block + 1)
+    assert len(q.pending) == 100 and len(q.published) == 200
+
+    # Above capacity with an admission bound: pending capped at 32 by
+    # construction, excess arrivals labelled QUEUE_FULL at submit at
+    # zero meter, service unchanged at 8/block. Explicit rejection
+    # instead of unbounded deferral; a QUEUE_FULL text may resubmit
+    # later when pending has drained.
+    q = BuildMeterQueue(max_pending=32)
+    queue_full = 0
+    max_backlog = 0
+    for block in range(25):
+        for i in range(12):
+            verdict = q.submit(f"p{block}-{i}", "owner", 1, item)
+            if verdict == "QUEUE_FULL":
+                queue_full += 1
+            else:
+                assert verdict == "QUEUED"
+        max_backlog = max(max_backlog, len(q.pending))
+        r = q.process_block("parent-a", period=block)
+        assert r["meter_used"] == CEILING
+        assert _counts(r["detail"])["PUBLISHED"] == 8
+    assert max_backlog == 32
+    assert len(q.pending) <= 32
+    assert queue_full > 0
+    assert len(q.published) == 200
+    # Drain with no arrivals: pending empties, then a previously
+    # refused text is admitted and publishes.
+    block = 25
+    while q.pending:
+        q.process_block("parent-a", period=block)
+        block += 1
+    assert q.submit("refused-earlier", "owner", 1, item) == "QUEUED"
+    r = q.process_block("parent-a", period=block)
+    assert r["detail"]["refused-earlier"]["verdict"] == "PUBLISHED"
+
+    # Mid-build abort bounds wasted work by the ceiling, not by the
+    # full build: a k=13 text builds in 24,654 ticks if run to
+    # completion; metered, it aborts at exactly 8,000 and the
+    # remaining 16,654 ticks of normalisation never happen. Eighteen
+    # synchronised copies of a proven-over text burn one ceiling
+    # total, not eighteen: the first proves it, the other seventeen
+    # are refused at zero meter by digest.
+    full, _, _ = _measure(choice_and(13))
+    assert full.build_used == 24_654
+    over = make_item(choice_and(12),
+                     assignment=tuple((f"c{i}a", True)
+                                      for i in range(12)))
+    q = BuildMeterQueue()
+    verdicts = [q.submit(f"sync{i}", "owner", 1, over)
+                for i in range(18)]
+    assert verdicts == ["QUEUED"] * 18
+    r = q.process_block("parent-a", period=0)
+    assert r["meter_used"] == CEILING
+    # The first copy proves it at exactly the ceiling; the other 17
+    # are labelled proven-over by digest in the same block at zero
+    # meter each.
+    assert _counts(r["detail"]) == {"EXCEEDS_BUILD_CEILING": 18}
+    r = q.process_block("parent-a", period=1)
+    assert r["meter_used"] == 0 and r["detail"] == {}
+    assert q.total_meter == CEILING
+    emit("queue stability, service 8x998/block: arrivals 6/block x50 "
+         "backlog 0 every block published 300; arrivals 8/block x50 "
+         "stable backlog 0 published 400 meter 7984/block; burst 100 "
+         "then 6/block drains exactly 2/block to empty; arrivals "
+         "12/block x25 without admission bound backlog grows exactly "
+         "4/block to 100 (queue-unstable -- no ceiling creates "
+         "capacity); with max_pending=32 pending never exceeds 32, "
+         f"excess QUEUE_FULL at submit zero meter ({queue_full} "
+         "refused), service still 8/block, refused text admitted "
+         "after drain; mid-build abort: k=13 full build 24654 ticks "
+         "aborts at 8000, 16654 ticks never happen; 18 synchronised "
+         "proven-over copies burn 8000 total, 17 labelled zero meter "
+         "in the same block")
