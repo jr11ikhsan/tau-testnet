@@ -54,9 +54,12 @@ class TestRefusalBucketNative(_PaketHarness, unittest.TestCase):
                    expiry_seconds=3600)
         codes = []
         started = time.perf_counter()
-        for _ in range(60):
+        for i in range(60):
+            # Distinct terms each time: identical repeats are answered
+            # from the admission cache and cost no evaluation.
             res = self._park_terms(sender=STRANGER, sk=SK_MALLORY,
-                                   hold_seconds=700, **bad)
+                                   hold_seconds=700,
+                                   **dict(bad, allowance_amount=500 + i))
             self.assertFalse(res["ok"], res)
             codes.append(res.get("code"))
             if res.get("code") == "ADMISSION_RATE_LIMITED":
