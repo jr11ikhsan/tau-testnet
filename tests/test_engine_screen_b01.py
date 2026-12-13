@@ -255,7 +255,7 @@ def screen_rule(text):
 
     feats = {"comparisons": 0, "cond_depth": 0, "or_total": 0,
              "bv384_cmps": 0, "nonlinear_rhs": 0, "outputs": set(),
-             "widths": {}}
+             "guard_arith": 0, "widths": {}}
 
     def walk(node, guard, cond_depth, under_and):
         kind = node[0]
@@ -305,15 +305,21 @@ def screen_rule(text):
                 if width >= 64:
                     raise ScreenReject("SCREEN_NONLINEAR_WIDE")
                 raise ScreenReject("SCREEN_NONLINEAR_PLACE")
-            if op in ("<<", ">>") and guard and width > 24:
-                raise ScreenReject("SCREEN_SHIFT_GUARD_WIDE")
+            if op in ("&", "|", "^", "<<", ">>"):
+                raise ScreenReject("SCREEN_BITWISE")
+            if guard and op in ("+", "-"):
+                feats["guard_arith"] += 1
+                if feats["guard_arith"] > 4:
+                    raise ScreenReject("SCREEN_GUARD_ARITH")
             walk(node[2], guard, cond_depth, False)
             walk(node[3], guard, cond_depth, False)
         elif kind == "ref":
             key = (node[1], node[2])
             if feats["widths"].setdefault(key, node[3]) != node[3]:
                 raise ScreenReject("SCREEN_WIDTH_MISMATCH")
-        elif kind in ("neg", "prime"):
+        elif kind == "prime":
+            raise ScreenReject("SCREEN_BITWISE")
+        elif kind == "neg":
             walk(node[1], guard, cond_depth, False)
 
     # Non-linear ops are admitted only as a direct output-RHS subtree:
@@ -334,7 +340,7 @@ def screen_rule(text):
     def walk2(node, guard, cond_depth, under_and, rhs_of_output=False):
         if rhs_of_output:
             # linear combinations of admitted non-linear terms
-            if node[0] == "bf" and node[1] in ("+", "-", "&", "|", "^"):
+            if node[0] == "bf" and node[1] in ("+", "-"):
                 walk_rhs(node[2])
                 walk_rhs(node[3])
                 return
@@ -425,6 +431,26 @@ REFUSED = {
     "shift_guard_wide": _unit(
         "((i300[t]:bv[64] << { 2 }:bv[64]) >= { 8 }:bv[64]) -> "
         "(o5[t]:bv[24] = { 1 }:bv[24])"),
+    "bitwise_guard_and": _unit(
+        "(((i300[t]:bv[64] & { 255 }:bv[64]) ^ i301[t]:bv[64]) "
+        ">= { 8 }:bv[64]) -> (o5[t]:bv[24] = { 1 }:bv[24])"),
+    "bitwise_guard_or_nested_cond": _unit(
+        "(((i300[t]:bv[64] | i301[t]:bv[64]) >= { 8 }:bv[64]) ? "
+        "(((i302[t]:bv[64] & i303[t]:bv[64]) >= { 4 }:bv[64]) ? "
+        "(o5[t]:bv[24] = { 1 }:bv[24]) : (o5[t]:bv[24] = { 2 }:bv[24])) "
+        ": (o5[t]:bv[24] = { 3 }:bv[24]))"),
+    "bitwise_rhs": _unit(
+        "o5[t]:bv[24] = i1[t]:bv[24] | i2[t]:bv[24]"),
+    "prime_guard": _unit(
+        "((i300[t]:bv[64]' ) >= { 8 }:bv[64]) -> "
+        "(o5[t]:bv[24] = { 1 }:bv[24])"),
+    "shift_narrow": _unit(
+        "((i1[t]:bv[24] << { 2 }:bv[24]) >= { 8 }:bv[24]) -> "
+        "(o5[t]:bv[24] = { 1 }:bv[24])"),
+    "guard_arith_chain": _unit(
+        "((((((i1[t]:bv[24] + { 1 }:bv[24]) + { 2 }:bv[24]) "
+        "+ { 3 }:bv[24]) + { 4 }:bv[24]) + { 5 }:bv[24]) "
+        ">= { 8 }:bv[24]) -> (o5[t]:bv[24] = { 1 }:bv[24])"),
 }
 
 
@@ -470,6 +496,68 @@ def test_screen_scale_and_hostile_variants():
         except ScreenReject:
             pass
     emit("ENGINE-SCREEN hostile disguises refused 3/3")
+
+
+def test_zero_bitwise_and_guard_arith_bound():
+    # Every bitwise/shift/complement placement refused labelled,
+    # guard or output RHS; chained guard arithmetic bounded.
+    expect = {"bitwise_guard_and": "SCREEN_BITWISE",
+              "bitwise_guard_or_nested_cond": "SCREEN_BITWISE",
+              "bitwise_rhs": "SCREEN_BITWISE",
+              "prime_guard": "SCREEN_BITWISE",
+              "shift_narrow": "SCREEN_BITWISE",
+              "shift_guard_wide": "SCREEN_BITWISE",
+              "guard_arith_chain": "SCREEN_GUARD_ARITH"}
+    for name, code in expect.items():
+        try:
+            screen_rule(REFUSED[name])
+            raise AssertionError(name)
+        except ScreenReject as exc:
+            assert exc.code == code, (name, exc.code)
+    emit(f"ENGINE-SCREEN zero-bitwise refused {len(expect)}/{len(expect)}")
+    # Odd boundary: exactly 4 guard arith ops admitted, 5 refused;
+    # reversed operand order identical verdicts.
+    four = _unit(
+        "(((((i1[t]:bv[24] + { 1 }:bv[24]) + { 2 }:bv[24]) "
+        "+ { 3 }:bv[24]) + { 4 }:bv[24]) >= { 8 }:bv[24]) -> "
+        "(o5[t]:bv[24] = { 1 }:bv[24])")
+    assert screen_rule(four)["guard_arith"] == 4
+    for op in ("&", "|", "^"):
+        for lhs, rhs in (("i300[t]:bv[64]", "i301[t]:bv[64]"),
+                         ("i301[t]:bv[64]", "i300[t]:bv[64]")):
+            try:
+                screen_rule(_unit(
+                    f"(({lhs} {op} {rhs}) >= {{ 8 }}:bv[64]) -> "
+                    "(o5[t]:bv[24] = { 1 }:bv[24])"))
+                raise AssertionError(op)
+            except ScreenReject as exc:
+                assert exc.code == "SCREEN_BITWISE"
+    emit("ENGINE-SCREEN guard_arith boundary 4 admit / 5 refuse; "
+         "bitwise reversed identical")
+    # Scale: 1,000 distinct bitwise-guard texts refused, timed;
+    # forward and reversed code sequences identical.
+    texts = [
+        _unit(f"((i300[t]:bv[64] & {{ {k} }}:bv[64]) "
+              ">= { 8 }:bv[64]) -> (o5[t]:bv[24] = { 1 }:bv[24])")
+        for k in range(1000)
+    ]
+
+    def codes(seq):
+        out = []
+        for text in seq:
+            try:
+                screen_rule(text)
+                out.append("ADMITTED")
+            except ScreenReject as exc:
+                out.append(exc.code)
+        return out
+
+    t0 = time.process_time()
+    forward = codes(texts)
+    elapsed = time.process_time() - t0
+    assert forward == ["SCREEN_BITWISE"] * 1000
+    assert codes(list(reversed(texts))) == list(reversed(forward))
+    emit(f"ENGINE-SCREEN bitwise scale1000 refused screen_s={elapsed:.3f}")
 
 
 # ------------------------------------------------------- distinct-text cap
@@ -774,7 +862,8 @@ def test_admitted_builds_and_refused_classes_on_real_engine(tmp_path):
                ADMITTED=json.dumps(ADMITTED),
                REFUSED=json.dumps({k: REFUSED[k] for k in (
                    "guard_div_bv64", "deep5_conditional",
-                   "cnf_or_under_and", "rhs_div_bv64")}))
+                   "cnf_or_under_and", "rhs_div_bv64",
+                   "bitwise_guard_or_nested_cond", "bitwise_guard_and")}))
     proc = subprocess.run([sys.executable, str(script)],
                           capture_output=True, text=True, env=env,
                           cwd=REPO_ROOT, timeout=300)
