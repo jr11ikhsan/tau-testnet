@@ -253,13 +253,17 @@ def screen_rule(text):
     if parser.pos != len(toks):
         raise ScreenReject("SCREEN_TRAILING")
 
-    feats = {"comparisons": 0, "cond_depth": 0, "or_total": 0,
-             "bv384_cmps": 0, "nonlinear_rhs": 0, "outputs": set(),
-             "guard_arith": 0, "widths": {}}
+    feats = {"comparisons": 0, "cond_depth": 0, "cond_total": 0,
+             "or_total": 0, "bv384_cmps": 0, "nonlinear_rhs": 0,
+             "outputs": set(), "guard_arith": 0, "arith_total": 0,
+             "widths": {}}
 
     def walk(node, guard, cond_depth, under_and):
         kind = node[0]
         if kind == "cond":
+            feats["cond_total"] += 1
+            if feats["cond_total"] > 4:
+                raise ScreenReject("SCREEN_COND_COUNT")
             feats["cond_depth"] = max(feats["cond_depth"], cond_depth + 1)
             if cond_depth + 1 > 2:
                 raise ScreenReject("SCREEN_COND_DEPTH")
@@ -307,6 +311,8 @@ def screen_rule(text):
                 raise ScreenReject("SCREEN_NONLINEAR_PLACE")
             if op in ("&", "|", "^", "<<", ">>"):
                 raise ScreenReject("SCREEN_BITWISE")
+            if op in ("+", "-"):
+                feats["arith_total"] += 1
             if guard and op in ("+", "-"):
                 feats["guard_arith"] += 1
                 if feats["guard_arith"] > 4:
@@ -341,6 +347,7 @@ def screen_rule(text):
         if rhs_of_output:
             # linear combinations of admitted non-linear terms
             if node[0] == "bf" and node[1] in ("+", "-"):
+                feats["arith_total"] += 1
                 walk_rhs(node[2])
                 walk_rhs(node[3])
                 return
@@ -353,6 +360,19 @@ def screen_rule(text):
     # in this scope, so walk2 is used for the root call below.
     walk(root, False, 0, False)
 
+    # Hill-climb tightening (2026-12-14): total arithmetic anywhere
+    # (guard + output RHS) was the admitted cost driver -- a 60-term
+    # output sum built in 0.613s CPU locally while every DNF x
+    # nonlinear x fan-out frontier stayed under 0.25s. Cap it, and
+    # cap the DNF x nonlinear x output product explicitly so
+    # loosening one factor later cannot silently raise the product.
+    if feats["arith_total"] > 32:
+        raise ScreenReject("SCREEN_ARITH_TOTAL")
+    feats["product"] = ((feats["or_total"] + 1)
+                        * (feats["nonlinear_rhs"] + 1)
+                        * max(1, len(feats["outputs"])))
+    if feats["product"] > 80:
+        raise ScreenReject("SCREEN_PRODUCT")
     if feats["comparisons"] > 12:
         raise ScreenReject("SCREEN_COMPARISONS")
     if feats["or_total"] > 3:
@@ -876,3 +896,196 @@ def test_admitted_builds_and_refused_classes_on_real_engine(tmp_path):
         emit(f"ENGINE-SCREEN real build admit {name} cpu_s={res['cpu_s']}")
     for name, res in out["refused_unscreened"].items():
         emit(f"ENGINE-SCREEN real build unscreened {name} {res}")
+
+
+# ------------------------------------------------- hill-climb frontier
+def _sum_text(n_terms, out=5, start=1):
+    return _unit(f"(o{out}[t]:bv[24] = "
+                 + " + ".join(f"i{start + k}[t]:bv[24]"
+                              for k in range(n_terms)) + ")")
+
+
+def _dnf_nonlin_text(or_terms=4):
+    guard = " || ".join(f"(i{k}[t]:bv[24] <= {{ {10 + k} }}:bv[24])"
+                         for k in range(1, or_terms + 1))
+    outs = " && ".join([
+        "(o5[t]:bv[24] = i10[t]:bv[24] * { 12345 }:bv[24])",
+        "(o8[t]:bv[24] = i11[t]:bv[24] / { 123 }:bv[24])",
+        "(o10[t]:bv[24] = i12[t]:bv[24] % { 1234 }:bv[24])",
+        "(o11[t]:bv[24] = i13[t]:bv[24] * { 54321 }:bv[24])"])
+    return _unit(f"({guard}) -> ({outs})")
+
+
+HILLCLIMB_FRONTIER = {
+    # DNF x nonlinear leaves x output fan-out at every cap at once:
+    # or_total=3, nonlinear_rhs=4, outputs=4, product=80.
+    "dnf4_nonlin4_out4": _dnf_nonlin_text(4),
+    # Same fan-out duplicated across a conditional's branches,
+    # comparisons=12 exactly.
+    "cond_dnf4_out4x2": _unit(
+        "((i1[t]:bv[24] <= { 11 }:bv[24]) || (i2[t]:bv[24] <= { 12 }:bv[24])"
+        " || (i3[t]:bv[24] <= { 13 }:bv[24]) || "
+        "(i4[t]:bv[24] <= { 14 }:bv[24])) ? "
+        "((o5[t]:bv[24] = i10[t]:bv[24] * { 12345 }:bv[24]) && "
+        "(o8[t]:bv[24] = i11[t]:bv[24] / { 123 }:bv[24]) && "
+        "(o10[t]:bv[24] = i12[t]:bv[24] + i13[t]:bv[24]) && "
+        "(o11[t]:bv[24] = i14[t]:bv[24] - i15[t]:bv[24])) : "
+        "((o5[t]:bv[24] = i16[t]:bv[24] % { 1234 }:bv[24]) && "
+        "(o8[t]:bv[24] = i17[t]:bv[24] * { 54321 }:bv[24]) && "
+        "(o10[t]:bv[24] = i18[t]:bv[24] + i19[t]:bv[24]) && "
+        "(o11[t]:bv[24] = i20[t]:bv[24] - i21[t]:bv[24]))"),
+    # Arithmetic-total boundary: 33-term sum, arith_total=32.
+    "sum33_arith32": _sum_text(33),
+    # Nonlinear + 8-term sum per output x4: arith_total=32 exactly.
+    "nonlin_sum8_out4": _unit(
+        "((i1[t]:bv[24] <= { 11 }:bv[24]) || (i2[t]:bv[24] <= { 12 }:bv[24])"
+        " || (i3[t]:bv[24] <= { 13 }:bv[24]) || "
+        "(i4[t]:bv[24] <= { 14 }:bv[24])) -> ("
+        + " && ".join(
+            f"(o{out}[t]:bv[24] = i{10 + i * 5}[t]:bv[24] "
+            f"{op} {{ {lit} }}:bv[24] + ("
+            + " + ".join(f"i{10 + i * 5 + j}[t]:bv[24]" for j in range(8))
+            + "))"
+            for i, (out, op, lit) in enumerate(
+                [(5, "*", 12345), (8, "/", 123),
+                 (10, "%", 1234), (11, "*", 54321)]))
+        + ")"),
+    # Four parallel conditionals, comparisons=12, cond_total=4.
+    "cond_parallel4": _unit(" && ".join(
+        f"((i{k}[t]:bv[24] <= i{k + 10}[t]:bv[24]) ? "
+        f"(o{[5, 8, 10, 11][k - 1]}[t]:bv[24] = "
+        f"i{20 + k}[t]:bv[24] + i{30 + k}[t]:bv[24]) : "
+        f"(o{[5, 8, 10, 11][k - 1]}[t]:bv[24] = "
+        f"i{25 + k}[t]:bv[24] - i{35 + k}[t]:bv[24]))"
+        for k in range(1, 5))),
+    # Guard sums at the guard-arith cap, DNF guard, nonlinear fan-out.
+    "guard_sums_dnf": _unit(
+        "(((i1[t]:bv[24] + i2[t]:bv[24]) <= (i3[t]:bv[24] + i4[t]:bv[24]))"
+        " || ((i5[t]:bv[24] + i6[t]:bv[24]) <= "
+        "(i7[t]:bv[24] + i8[t]:bv[24]))) -> "
+        "((o5[t]:bv[24] = i10[t]:bv[24] * { 12345 }:bv[24]) && "
+        "(o8[t]:bv[24] = i11[t]:bv[24] / { 123 }:bv[24]) && "
+        "(o10[t]:bv[24] = i12[t]:bv[24] % { 1234 }:bv[24]) && "
+        "(o11[t]:bv[24] = i13[t]:bv[24] * { 54321 }:bv[24]))"),
+}
+
+
+def test_hillclimb_class_refused_counter_by_counter():
+    # Own constructions isolating each reported counter of the
+    # hill-climb class (1664 bytes, arith22, mul4/divmod4,
+    # nonlinear-depth2, cond12, or4, guard_arith4, outputs7):
+    # every one is refused by this screen before any engine build.
+    def deepcond(n):
+        if n == 0:
+            return "(o5[t]:bv[24] = { 1 }:bv[24])"
+        return (f"((i{n}[t]:bv[24] <= {{ {n} }}:bv[24]) ? {deepcond(n - 1)}"
+                " : (o5[t]:bv[24] = { 2 }:bv[24]))")
+
+    cases = {
+        "bytes1664": (ADMITTED["guard_linear"]
+                      + " " * (1664 - len(ADMITTED["guard_linear"])),
+                      "SCREEN_BYTES"),
+        "outputs7": (_unit(" && ".join(
+            f"(o{o}[t]:bv[24] = {{ 1 }}:bv[24])"
+            for o in (5, 8, 10, 11, 12, 13, 14))), "SCREEN_OUTPUTS"),
+        "or4_product100": (_dnf_nonlin_text(5), "SCREEN_PRODUCT"),
+        "cond12": (_unit(deepcond(12)), "SCREEN_COND_DEPTH"),
+        "nonlin_depth2_mul": (
+            _unit("(o5[t]:bv[24] = (i1[t]:bv[24] * { 123 }:bv[24])"
+                  " * { 456 }:bv[24])"), "SCREEN_NONLINEAR_PLACE"),
+        "nonlin_depth2_divmod": (
+            _unit("(o5[t]:bv[24] = (i1[t]:bv[24] / { 123 }:bv[24])"
+                  " % { 456 }:bv[24])"), "SCREEN_NONLINEAR_PLACE"),
+        "guard_arith22": (_unit(
+            "((" + " + ".join(f"i{k}[t]:bv[24]" for k in range(1, 24))
+            + ") >= { 1 }:bv[24]) -> (o5[t]:bv[24] = { 1 }:bv[24])"),
+            "SCREEN_GUARD_ARITH"),
+        "guard_mul": (_unit(
+            "((i1[t]:bv[24] * { 123 }:bv[24]) >= { 8 }:bv[24])"
+            " -> (o5[t]:bv[24] = { 1 }:bv[24])"),
+            "SCREEN_NONLINEAR_GUARD"),
+        "guard_divmod": (_unit(
+            "((i1[t]:bv[24] % { 123 }:bv[24]) >= { 8 }:bv[24])"
+            " -> (o5[t]:bv[24] = { 1 }:bv[24])"),
+            "SCREEN_NONLINEAR_GUARD"),
+    }
+    for name, (text, code) in cases.items():
+        try:
+            screen_rule(text)
+            raise AssertionError(name)
+        except ScreenReject as exc:
+            assert exc.code == code, (name, exc.code)
+        emit(f"HILLCLIMB refuse {name} code={code} bytes={len(text.encode())}")
+
+
+def test_hillclimb_tightened_caps_two_directions():
+    # arith_total: 32 admitted, 33 refused; reversed sum identical.
+    assert screen_rule(_sum_text(33))["arith_total"] == 32
+    for text in (_sum_text(34),
+                 _unit("(o5[t]:bv[24] = "
+                       + " + ".join(f"i{34 - k}[t]:bv[24]"
+                                    for k in range(34)) + ")")):
+        try:
+            screen_rule(text)
+            raise AssertionError("arith33 admitted")
+        except ScreenReject as exc:
+            assert exc.code == "SCREEN_ARITH_TOTAL"
+    # product: 80 admitted at the frontier, 100 refused above.
+    assert screen_rule(_dnf_nonlin_text(4))["product"] == 80
+    # cond_total: 4 admitted, 5 refused labelled.
+    assert screen_rule(HILLCLIMB_FRONTIER["cond_parallel4"])["cond_total"] == 4
+    five = _unit(" && ".join(
+        f"((i{k}[t]:bv[24] <= {{ {k} }}:bv[24]) ? "
+        f"(o5[t]:bv[24] = {{ 1 }}:bv[24]) : (o5[t]:bv[24] = {{ 2 }}:bv[24]))"
+        for k in range(1, 6)))
+    try:
+        screen_rule(five)
+        raise AssertionError("cond5 admitted")
+    except ScreenReject as exc:
+        assert exc.code == "SCREEN_COND_COUNT"
+    emit("HILLCLIMB caps arith32/33 product80/100 cond4/5 two directions")
+    # Scale + hostile: 1,000 distinct frontier variants screened,
+    # forward and reversed verdicts identical; whitespace-padded
+    # over-cap sum still refused.
+    texts = [_sum_text(33, start=1 + (k % 5)) for k in range(1000)]
+    t0 = time.process_time()
+    forward = [screen_rule(t)["arith_total"] for t in texts]
+    elapsed = time.process_time() - t0
+    assert forward == [32] * 1000
+    assert [screen_rule(t)["arith_total"]
+            for t in reversed(texts)] == list(reversed(forward))
+    try:
+        screen_rule(_sum_text(34) + " " * 200)
+        raise AssertionError("padded arith33 admitted")
+    except ScreenReject as exc:
+        assert exc.code in ("SCREEN_ARITH_TOTAL", "SCREEN_BYTES")
+    emit(f"HILLCLIMB scale1000 screen_s={elapsed:.3f} hostile padded refused")
+
+
+@requires_native
+def test_hillclimb_frontier_builds_on_real_engine():
+    # Worst admitted frontier, each in a fresh subprocess with a
+    # hard 15s timeout; CPU is the engine build call only.
+    grandchild = (
+        "import os,sys,time; sys.path.insert(0, os.environ['REPO_ROOT']);"
+        "import tau_native; tau=tau_native.load_tau_module();"
+        "t0=time.process_time(); res=tau.get_interpreter(sys.stdin.read());"
+        "print('CPU_S', round(time.process_time()-t0,3), res is not None)"
+    )
+    worst = 0.0
+    for name, text in HILLCLIMB_FRONTIER.items():
+        feats = screen_rule(text)
+        proc = subprocess.run(
+            [sys.executable, "-c", grandchild], input=text,
+            capture_output=True, text=True, timeout=15,
+            env=dict(os.environ, REPO_ROOT=REPO_ROOT))
+        line = [ln for ln in proc.stdout.splitlines()
+                if ln.startswith("CPU_S ")]
+        assert line and line[-1].endswith("True"), (name, proc.stdout,
+                                                    proc.stderr[-500:])
+        cpu = float(line[-1].split()[1])
+        worst = max(worst, cpu)
+        assert cpu < 5, (name, cpu)
+        emit(f"HILLCLIMB real build {name} bytes={len(text.encode())} "
+             f"cpu_s={cpu} {feats}")
+    emit(f"HILLCLIMB frontier worst cpu_s={worst}")
