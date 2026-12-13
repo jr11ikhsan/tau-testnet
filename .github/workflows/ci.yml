@@ -117,5 +117,6 @@ jobs:
           tests/test_balasan_b01_siklus.py
           tests/test_budget_b01_batas.py
           tests/test_biaya_b01_bound.py
+          tests/test_meter_b01_aktual.py
           -p no:asyncio -v
           "
