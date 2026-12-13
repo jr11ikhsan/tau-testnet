@@ -657,8 +657,9 @@ def _effects(db_path, record, height):
                    if r["status"] == "accepted" and r["height"] <= height]
         labels = _label_effects(context)
         cold_ms = round((time.perf_counter() - t0) * 1000, 3)
-        _effect_cache.clear()
         _effect_cache[key] = (labels, cold_ms)
+        while len(_effect_cache) > 16:
+            _effect_cache.pop(next(iter(_effect_cache)))
         return labels, False, cold_ms
 
 
