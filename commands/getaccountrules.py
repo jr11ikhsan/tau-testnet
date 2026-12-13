@@ -828,11 +828,23 @@ def _leaf_hash(row):
         payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _presence(rows):
-    """(root, per-row inclusion proofs) for `rows` in answer order."""
+def _bound_root(merkle_root, covered_block_hash):
+    """Bind the coverage root to the block it covers, so the same
+    row set at two heights (or on two forks) never replays as the
+    same coverage claim."""
+    if not covered_block_hash:
+        return merkle_root
+    return hashlib.sha256(
+        b"getaccountrules:coverage:" + covered_block_hash.encode()
+        + b":" + bytes.fromhex(merkle_root)).hexdigest()
+
+
+def _presence(rows, covered_block_hash=None):
+    """(root, per-row inclusion proofs) for `rows` in answer order,
+    root bound to `covered_block_hash` when given."""
     leaves = [_leaf_hash(r) for r in rows]
     if not leaves:
-        return _EMPTY_ROOT, []
+        return _bound_root(_EMPTY_ROOT, covered_block_hash), []
     levels = [leaves]
     while len(levels[-1]) > 1:
         level = levels[-1]
@@ -855,12 +867,13 @@ def _presence(rows):
             pos //= 2
         proofs.append({"leaf_index": idx, "leaf_hash": leaves[idx],
                        "proof": steps})
-    return levels[-1][0], proofs
+    return _bound_root(levels[-1][0], covered_block_hash), proofs
 
 
-def verify_presence(row, presence, root):
+def verify_presence(row, presence, root, covered_block_hash=None):
     """Reader-side check, exported for tests/clients: recompute the
-    leaf from the row and fold the proof to the coverage root."""
+    leaf from the row and fold the proof to the coverage root
+    (bound to `covered_block_hash` when the answer states one)."""
     if presence is None or _leaf_hash(row) != presence.get("leaf_hash"):
         return False
     cur = presence["leaf_hash"]
@@ -868,7 +881,7 @@ def verify_presence(row, presence, root):
         sib = step["sibling"]
         pair = (sib + cur) if step["side"] == "left" else (cur + sib)
         cur = hashlib.sha256(bytes.fromhex(pair)).hexdigest()
-    return cur == root
+    return _bound_root(cur, covered_block_hash) == root
 
 
 # --- Async effect labels ---------------------------------------------------
@@ -1004,7 +1017,8 @@ def execute(raw_command: str, container):
     known = any(r["sender"] == address for r in record["outcomes"])
     unit_ids = [r["clause_id"] for r in mine if r["status"] == "accepted"]
     labels, effect_info = _effects_async(record, height, unit_ids)
-    root, proofs = _presence(mine)
+    root, proofs = _presence(
+        mine, record["blocks"][height]["block_hash"])
     proof_by_id = {r["clause_id"]: p for r, p in zip(mine, proofs)}
 
     def attach(row):

@@ -338,7 +338,8 @@ def test_01_provenance_presence_async_over_production_rpc(base):
         assert pres["covered_head_block_hash"] == crafted["block_hash"]
         for row in carol["outcomes"]:
             assert gar.verify_presence(
-                row, row["presence"], pres["coverage_root"]), row
+                row, row["presence"], pres["coverage_root"],
+                pres["covered_head_block_hash"]), row
         # Replay: the same read answers the identical root/proofs.
         again = _rules(d, "carol")
         assert again["presence"] == pres
@@ -350,20 +351,27 @@ def test_01_provenance_presence_async_over_production_rpc(base):
         swapped[0]["rule_text"], swapped[1]["rule_text"] = \
             swapped[1]["rule_text"], swapped[0]["rule_text"]
         assert not gar.verify_presence(
-            swapped[0], swapped[0]["presence"], pres["coverage_root"])
+            swapped[0], swapped[0]["presence"], pres["coverage_root"],
+            pres["covered_head_block_hash"])
         tampered = copy.deepcopy(carol["outcomes"][0])
         if tampered["presence"]["proof"]:
             sib = tampered["presence"]["proof"][0]["sibling"]
             tampered["presence"]["proof"][0]["sibling"] = \
                 ("0" if sib[0] != "0" else "1") + sib[1:]
             assert not gar.verify_presence(
-                tampered, tampered["presence"], pres["coverage_root"])
-        dropped_root, _ = gar._presence(carol["outcomes"][:-1])
+                tampered, tampered["presence"], pres["coverage_root"],
+                pres["covered_head_block_hash"])
+        dropped_root, _ = gar._presence(
+            carol["outcomes"][:-1], pres["covered_head_block_hash"])
         assert dropped_root != pres["coverage_root"]
         reversed_root, _ = gar._presence(
-            list(reversed(carol["outcomes"])))
+            list(reversed(carol["outcomes"])),
+            pres["covered_head_block_hash"])
         assert reversed_root != pres["coverage_root"]
-        _log("PRESENCE hostile swap/tamper/drop/reverse all fail")
+        assert not gar.verify_presence(
+            carol["outcomes"][0], carol["outcomes"][0]["presence"],
+            pres["coverage_root"], "f" * 64)
+        _log("PRESENCE hostile swap/tamper/drop/reverse/replay all fail")
 
         # Authoritative anchor stated in the answer.
         auth = carol["authoritative"]
@@ -387,7 +395,8 @@ def test_01_provenance_presence_async_over_production_rpc(base):
             for row in ans["outcomes"]:
                 assert gar.verify_presence(
                     row, row["presence"],
-                    ans["presence"]["coverage_root"])
+                    ans["presence"]["coverage_root"],
+                    ans["presence"]["covered_head_block_hash"])
             _log(f"HIST h{h} leaves={ans['presence']['leaf_count']} "
                  f"root={roots[h][:16]}")
         assert roots[1] != roots[2]
@@ -400,7 +409,8 @@ def test_01_provenance_presence_async_over_production_rpc(base):
         assert erin["account_known"] is False
         assert erin["clauses"] == [] and erin["outcomes"] == []
         assert erin["presence"]["leaf_count"] == 0
-        assert erin["presence"]["coverage_root"] == gar._EMPTY_ROOT
+        assert erin["presence"]["coverage_root"] == gar._bound_root(
+            gar._EMPTY_ROOT, erin["presence"]["covered_head_block_hash"])
         assert erin["presence"]["missing_coverage"] == []
 
         # Warm timing, odd count, reversed accounts.
@@ -589,14 +599,15 @@ def test_02_presence_scale_odd_counts():
                 "builder": "b" * 96, "foreign_builder": True},
         } for i in range(n)]
         t0 = time.perf_counter()
-        root, proofs = gar._presence(rows)
+        ctx = f"{n:064x}"
+        root, proofs = gar._presence(rows, ctx)
         ms = (time.perf_counter() - t0) * 1000
         scale[n] = round(ms, 3)
-        assert all(gar.verify_presence(r, p, root)
+        assert all(gar.verify_presence(r, p, root, ctx)
                    for r, p in zip(rows, proofs))
         flipped = copy.deepcopy(rows[-1])
         flipped["provenance"]["foreign_builder"] = False
-        assert not gar.verify_presence(flipped, proofs[-1], root)
+        assert not gar.verify_presence(flipped, proofs[-1], root, ctx)
         _log(f"SCALE leaves={n} root_ms={ms:.3f} "
              f"proof_len={len(proofs[-1]['proof'])} root={root[:16]}")
     _log(f"SCALE presence_ms={scale} (synthetic rows)")
