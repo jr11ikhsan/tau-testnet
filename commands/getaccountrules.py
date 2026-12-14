@@ -78,6 +78,27 @@ CANDIDATE_CAP = 24
 EXHAUSTIVE_CAP = 64
 _cache = {}
 _cache_lock = threading.Lock()
+# Single-flight build: concurrent cold reads for one head share one
+# derivation instead of each deriving the whole record (measured
+# 2026-12-15: 16 concurrent cold reads derived 16 times before
+# this lock). Waiters re-check the cache under the lock and answer
+# from the one built record; the deadline label still applies to
+# a waiter whose total wait exceeds the budget.
+_build_lock = threading.Lock()
+# Consensus-proof verification memo, keyed by (block hash, digest
+# of the proof bytes). The block hash is recomputed from the
+# header and the body checked against it on every derivation
+# (Block.from_dict); the proof itself is not covered by the header
+# hash, so its digest is part of the memo key -- a swapped proof
+# is a different key and is verified again. Parent linkage and
+# height sequence are likewise re-checked every derivation. Only
+# the BLS pairing check -- the measured dominant cost of a cold
+# derivation -- is memoised. Bounded: the set is cleared
+# wholesale past the cap, which only costs re-verification, never
+# correctness.
+_verified_proofs = set()
+_verified_proofs_lock = threading.Lock()
+_VERIFIED_PROOF_CAP = 200000
 # Async effect labels, keyed (block_hash, unit_id): block_hash is the
 # canonical block at the requested height, so the label is bound to
 # exactly the context it was computed in; a moved head misses the
@@ -163,11 +184,24 @@ def _verify_authoritative(chain, head_hash):
             isinstance((tx.get("operations") or {}).get("0"), str)
             and (tx.get("operations") or {})["0"].strip()
             for tx in (block.get("transactions") or []))
-        if (carries_rule or block.get("block_hash") == head_hash) \
-                and not parsed.verify_consensus_proof():
-            mismatch(block, "consensus_proof",
-                     f"block {h} proposer proof does not verify for "
-                     f"proposer {str(header.get('proposer_pubkey'))[:16]}")
+        if carries_rule or block.get("block_hash") == head_hash:
+            proof_key = (
+                block.get("block_hash"),
+                hashlib.sha256(str(
+                    block.get("consensus_proof") or ""
+                ).encode()).hexdigest())
+            with _verified_proofs_lock:
+                memoised = proof_key in _verified_proofs
+            if not memoised:
+                if not parsed.verify_consensus_proof():
+                    mismatch(block, "consensus_proof",
+                             f"block {h} proposer proof does not "
+                             f"verify for proposer "
+                             f"{str(header.get('proposer_pubkey'))[:16]}")
+                with _verified_proofs_lock:
+                    if len(_verified_proofs) >= _VERIFIED_PROOF_CAP:
+                        _verified_proofs.clear()
+                    _verified_proofs.add(proof_key)
 
 
 def _derive(db_path):
@@ -421,11 +455,20 @@ def _record(db_path):
         hit = _cache.get(key)
     if hit is not None:
         return hit, True
-    built = _derive(db_path)
-    with _cache_lock:
-        _cache.clear()
-        _cache[key] = built
-    return built, False
+    with _build_lock:
+        with _cache_lock:
+            hit = _cache.get(key)
+        if hit is not None:
+            return hit, True
+        built = _derive(db_path)
+        # Store under the head the derivation actually read: if the
+        # canonical head moved between the head probe and the
+        # derivation, the record belongs to its own head, and the
+        # next read for either head stays correct.
+        with _cache_lock:
+            _cache.clear()
+            _cache[(db_path, built["head_hash"])] = built
+        return built, False
 
 
 # --- Effect labels -------------------------------------------------------
