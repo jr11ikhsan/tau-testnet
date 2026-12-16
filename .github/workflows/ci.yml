@@ -121,6 +121,7 @@ jobs:
           tests/test_meter_b01_aktual.py
           tests/test_buildmeter_b01.py
           tests/test_engine_screen_b01.py
+          tests/test_capacity_b01.py
           tests/test_warm_recheck_native.py
           tests/test_speculation_fork_native.py
           tests/test_shrink_declared_width_native.py
