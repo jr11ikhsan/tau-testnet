@@ -117,5 +117,6 @@ jobs:
           tests/test_speculation_fork_native.py
           tests/test_shrink_declared_width_native.py
           tests/test_step_refused_recheck_native.py
+          tests/test_acceptance5_b01.py
           -p no:asyncio -v
           "
