@@ -418,3 +418,54 @@ def test_createblock_guard_defers_over_ceiling_keeps_ungated(monkeypatch):
     assert unreserved == [4, 5, 7]
     assert [t["sequence_number"] for t in txs] == [0, 1, 2, 3, 6]
     assert ids == [0, 1, 2, 3, 6]
+
+
+def test_apply_approval_completion_defers_without_killing_request(
+        monkeypatch):
+    # A completion past the ceiling was not judged, so it must not
+    # resolve the request failed or consume the vote: the request
+    # stays open and the same vote executes it in the next block.
+    monkeypatch.setattr(sender_policy, "GATE_BLOCK_JUDGING_CEILING", 1)
+    lm, recipients = _engine_lm(1)
+    lm.rule_offers.accepted_clauses[(ap.BOB, 5)] = _body(0)
+    ev = MockPolicyEvaluator(decide=_decide, pool="apply")
+    sender_policy.set_evaluator("apply", ev)
+    req = ap._request()
+    filler = _pay(ap.STRANGER, ap.SK_STRANGER, recipients[0], 0)
+    vote = ap.vote_tx(req)
+    result, post_lm, _ = ap._apply(
+        [ap.request_tx(req), filler, vote], lm=lm,
+        balances={ap.ALICE: 100000, ap.AUTH: 10, ap.SCAN: 10,
+                  ap.BOB: 0, ap.STRANGER: 10000})
+    outcomes = {o.tx_id: o for o in result.outcomes}
+    assert outcomes[vote["tx_id"]].reason == "recipient_judging_deferred"
+    entry = post_lm.approval_requests.get_request(req.request_id)
+    assert entry is not None, "deferred completion must stay open"
+    assert entry.voted == {}, "the vote must not be consumed"
+    assert ap._balances(result)[ap.BOB] == 0
+    result2, post_lm2, _ = ap._apply(
+        [vote], lm=post_lm, balances=ap._balances(result))
+    assert post_lm2.approval_requests.get_request(req.request_id) is None
+    assert ap._balances(result2)[ap.BOB] == req.amount
+
+
+def test_apply_park_defers_without_escrow(monkeypatch):
+    import test_retractable_apply as ra
+    monkeypatch.setattr(sender_policy, "GATE_BLOCK_JUDGING_CEILING", 0)
+    chain = ra.Chain({ra.ALICE: 100000, ra.BOB: 0, ra.CAROL: 0})
+    chain.lm.activate_recipient_policy()
+    chain.lm.rule_offers.accepted_clauses[(ra.BOB, 5)] = _body(0)
+    sender_policy.set_evaluator(
+        "apply", MockPolicyEvaluator(decide=_decide, pool="apply"))
+    park = ra.park_tx(amount=100, at_height=ra.HEIGHT + 10)
+    result = chain.block([park])
+    assert park["tx_id"] in result.invalid_tx_ids
+    outcomes = {o.tx_id: o for o in result.outcomes}
+    assert outcomes[park["tx_id"]].reason == "recipient_judging_deferred"
+    assert chain.bal[ra.ALICE] == 100000, "no escrow debit on deferral"
+    assert not chain.book.open
+    monkeypatch.setattr(sender_policy, "GATE_BLOCK_JUDGING_CEILING",
+                        CEILING)
+    result = chain.block([park], height=ra.HEIGHT + 1)
+    assert park["tx_id"] in result.accepted_tx_ids
+    assert chain.book.open

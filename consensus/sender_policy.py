@@ -254,6 +254,7 @@ class GateBlockJudgingBudget:
         self.judged += 1
 
 
+
 class GateEvaluationBudget:
     """Evaluation counter for one transaction's recipient-gate work.
 

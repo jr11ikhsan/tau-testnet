@@ -1223,6 +1223,30 @@ class ApprovalRequestLifecycleManager:
                 self.decline_reasons[(vote.request_id, vote.voter_pubkey)] = vote.reason
         return slot
 
+    def uncommit_vote(self, vote: TransferVote) -> bool:
+        """Take back a recorded vote, leaving the request open.
+
+        For a completion deferred before judging (the block judging
+        ceiling): the vote was recorded prospectively, the transfer
+        was not judged, and the same vote must be presentable again in
+        a later block. Nothing else about the request changes.
+        """
+        entry = self.open_requests.get(vote.request_id)
+        if entry is None:
+            return False
+        slot = self._slot_for_voter(entry, vote.voter_pubkey)
+        if slot is None:
+            return False
+        if entry.voted.get(slot) == vote.voter_pubkey:
+            del entry.voted[slot]
+            return True
+        if slot in entry.declined:
+            entry.declined.discard(slot)
+            self.decline_reasons.pop(
+                (vote.request_id, vote.voter_pubkey), None)
+            return True
+        return False
+
     def resolve(self, request_id: bytes, status: int) -> bool:
         """Move a request to a terminal state. False when it was not open."""
         entry = self.open_requests.pop(request_id, None)

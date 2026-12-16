@@ -2872,6 +2872,23 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                         tx_receipt["logs"].append(
                                             "Parked transfer executed: " + vote.request_id_hex
                                         )
+                                    elif tx_receipt.get("reason") == \
+                                            "recipient_judging_deferred":
+                                        # Not judged, so nothing is decided:
+                                        # the request stays open, the
+                                        # recorded vote is taken back, and
+                                        # the vote transaction itself defers
+                                        # retryable (the closure's hard
+                                        # reject stands, sequence
+                                        # unconsumed) for a later block.
+                                        staged_writes.clear()
+                                        approvals.uncommit_vote(vote)
+                                        tx_receipt["logs"].append(
+                                            "Parked transfer deferred by "
+                                            "recipient judging ceiling; "
+                                            "request stays open: "
+                                            + vote.request_id_hex
+                                        )
                                     else:
                                         # The closure hard-rejects on its own
                                         # failure paths, which is right for an
