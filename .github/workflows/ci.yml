@@ -123,6 +123,7 @@ jobs:
           tests/test_engine_screen_b01.py
           tests/test_capacity_b01.py
           tests/test_seal_b01.py
+          tests/test_memory_retention_b01.py
           tests/test_warm_recheck_native.py
           tests/test_speculation_fork_native.py
           tests/test_shrink_declared_width_native.py
