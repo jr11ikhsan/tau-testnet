@@ -1018,6 +1018,12 @@ class TestGetgovernanceScheduledPatch(unittest.TestCase):
                 return {"block_hash": "ab" * 32,
                         "header": {"block_number": 7}}
 
+            def current_tip(self):
+                return "ab" * 32
+
+            def get_block_by_hash(self, block_hash):
+                return self.get_canonical_head_block()
+
             def get_mempool_txs(self):
                 return []
 
