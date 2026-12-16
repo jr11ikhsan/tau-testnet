@@ -188,6 +188,79 @@ def _drop_sequence_gap_orphans(transactions, execution_transactions, reserved_id
     return dropped_ids
 
 
+def _gated_transfer_count(tx, clause_for) -> int:
+    """How many recipient-gate judging evaluations this tx would spend.
+
+    Mirrors apply's counting (consensus/engine.py): a user_tx leg or a
+    retractable park whose recipient has an inbound-capable clause,
+    self-transfers exempt. A transfer_vote completes a parked request
+    whose recipient lives in the approval book, not in the tx, so it is
+    not counted here; apply still counts and defers it past the ceiling.
+    """
+    from consensus import sender_policy
+
+    if not isinstance(tx, dict):
+        return 0
+    tx_type = tx.get("tx_type", "user_tx")
+    sender = str(tx.get("sender_pubkey") or "")
+    recipients = []
+    if tx_type == "user_tx":
+        operations = tx.get("operations") or {}
+        legs = operations.get("1") if isinstance(operations, dict) else None
+        for leg in legs or []:
+            if isinstance(leg, (list, tuple)) and len(leg) >= 2:
+                recipients.append(str(leg[1]))
+    elif tx_type == "retractable_transfer":
+        recipients.append(str(tx.get("recipient_pubkey") or ""))
+    return sum(
+        1 for recipient in recipients
+        if recipient and recipient.lower() != sender.lower()
+        and sender_policy.gate_applies(clause_for, recipient)
+    )
+
+
+def _drop_over_judging_ceiling(transactions, execution_transactions,
+                               reserved_ids, clause_for, ceiling=None):
+    """Defer txs that would spend past the block judging ceiling.
+
+    Apply defers a gated transfer past
+    sender_policy.GATE_BLOCK_JUDGING_CEILING retryable, but a tx
+    included only to defer wastes its block slot and is disposed with
+    the block. Dropping it here leaves it in the mempool for the next
+    block, where it is judged and reaches the same verdict. Order is
+    the selection order already chosen (fee priority, per-sender
+    sequence restored); ungated txs are never dropped by this guard.
+    All three lists are mutated in lockstep; returns dropped ids.
+    """
+    from consensus import sender_policy
+
+    if ceiling is None:
+        ceiling = sender_policy.GATE_BLOCK_JUDGING_CEILING
+    judged = 0
+    dropped_ids = []
+    kept = []
+    for i, tx in enumerate(transactions):
+        count = _gated_transfer_count(tx, clause_for)
+        if count and judged + count > ceiling:
+            dropped_ids.append(reserved_ids[i])
+            continue
+        judged += count
+        kept.append(i)
+    if not dropped_ids:
+        return []
+    for lst in (transactions, execution_transactions, reserved_ids):
+        lst[:] = [lst[i] for i in kept]
+    print(
+        f"[INFO][createblock] Deferred {len(dropped_ids)} tx(s) past the "
+        f"recipient judging ceiling ({judged}/{ceiling} gated transfers)"
+    )
+    try:
+        db.unreserve_mempool_txs(dropped_ids)
+    except Exception:
+        pass
+    return dropped_ids
+
+
 def _restore_per_sender_sequence_order(transactions, execution_transactions, reserved_ids):
     """
     reserve_mempool_txs orders by fee priority, which can place a sender's
@@ -648,6 +721,19 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
     # sequence order; restore per-sender ascending sequence within the
     # slots that sender occupies (global priority assignment preserved).
     _restore_per_sender_sequence_order(transactions, execution_transactions, filtered_reserved_ids)
+
+    # The recipient gate judges at most GATE_BLOCK_JUDGING_CEILING gated
+    # transfers per block; apply defers the rest retryable. Defer them
+    # here instead, so they stay in the mempool for the next block
+    # rather than being disposed with this one. Runs before the orphan
+    # drop below, so a sender whose gated tx waits also waits its
+    # later sequences.
+    _lm = chain_state._lifecycle_manager
+    if getattr(_lm, "recipient_policy_active", False) is True:
+        _drop_over_judging_ceiling(
+            transactions, execution_transactions, filtered_reserved_ids,
+            _lm.rule_offers.clause_for,
+        )
 
     # Lane quotas can leave a sender's LOWER-numbered transaction behind while
     # including a higher one -- the fast lane takes seq 6 while seq 5 sits in

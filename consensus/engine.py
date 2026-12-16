@@ -1604,10 +1604,16 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
         # One block's recipient-gate attribution probes, counted across
         # every transaction in block order. Count-based, so every
-        # validator stops attributing at the same evaluation; judging
-        # evaluations are never ceilinged (consensus/sender_policy.py).
+        # validator stops attributing at the same evaluation
+        # (consensus/sender_policy.py). Judging evaluations are
+        # ceilinged per block the same way: a gated transfer past the
+        # ceiling is not judged, and its transaction is deferred
+        # retryable -- no debit, no fee, sequence unconsumed -- so the
+        # same transaction in a later block reaches the same verdict.
         gate_block_budget = sender_policy.GateEvaluationBudget(
             ceiling=sender_policy.GATE_BLOCK_PROBE_CEILING)
+        gate_judging_budget = sender_policy.GateBlockJudgingBudget(
+            ceiling=sender_policy.GATE_BLOCK_JUDGING_CEILING)
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
@@ -2122,15 +2128,58 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                             else:
                                 hold, context = 0, tau_defs.CONTEXT_INCOMING_FINAL
                                 recip_facts = None
-                            recip_blocks, recip_info = \
-                                sender_policy.recipient_clause_blocks(
-                                    lifecycle_mgr.rule_offers.clause_for,
-                                    to_addr, tau_input_stream_values,
-                                    hold=hold, context=context, pool="apply",
-                                    timeout=getattr(_session, "request_budget", None),
-                                    facts=recip_facts,
-                                    eval_budget=gate_eval_budget,
+                            try:
+                                recip_blocks, recip_info = \
+                                    sender_policy.recipient_clause_blocks(
+                                        lifecycle_mgr.rule_offers.clause_for,
+                                        to_addr, tau_input_stream_values,
+                                        hold=hold, context=context,
+                                        pool="apply",
+                                        timeout=getattr(
+                                            _session, "request_budget", None),
+                                        facts=recip_facts,
+                                        eval_budget=gate_eval_budget,
+                                        judging_budget=gate_judging_budget,
+                                    )
+                            except sender_policy.GateJudgingDeferred as deferred:
+                                # Not judged, so no verdict exists to
+                                # change: the whole transaction defers
+                                # through the hard-reject path (staged
+                                # writes discarded, no fee, sequence
+                                # unconsumed), labelled retryable. The
+                                # same transaction in a later block is
+                                # judged then and reaches the verdict it
+                                # would have reached here.
+                                logger.info(
+                                    "Transfer deferred by the block judging "
+                                    "ceiling for %s->%s (%d judged, "
+                                    "ceiling %d)",
+                                    str(from_addr)[:10], str(to_addr)[:10],
+                                    deferred.judged, deferred.ceiling,
                                 )
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                                tx_receipt["reason"] = \
+                                    "recipient_judging_deferred"
+                                tx_receipt["retryable"] = True
+                                tx_receipt["recipient_policy"] = {
+                                    "reason": "recipient_judging_deferred",
+                                    "code": "RECIPIENT_JUDGING_DEFERRED",
+                                    "retryable": True,
+                                    "judged_in_block": deferred.judged,
+                                    "ceiling": deferred.ceiling,
+                                }
+                                tx_receipt["logs"].append(
+                                    "Transfer deferred by recipient judging "
+                                    "ceiling "
+                                    "(reason=recipient_judging_deferred, "
+                                    "code=RECIPIENT_JUDGING_DEFERRED, "
+                                    "retryable=true, "
+                                    f"judged_in_block={deferred.judged}, "
+                                    f"ceiling={deferred.ceiling})"
+                                )
+                                return False
                             if recip_blocks:
                                 logger.info(
                                     "Transfer rejected by the recipient's policy for %s->%s (%s)",
@@ -3539,6 +3588,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     # never pays anything.
                     rejected_receipt["reason"] = tx_receipt["reason"]
                     rejected_receipt["fee_charged"] = 0
+                    if tx_receipt.get("retryable"):
+                        # Deferred, not refused: the same transaction,
+                        # sequence unconsumed, may be included again.
+                        rejected_receipt["retryable"] = True
                 receipts[tx_id] = rejected_receipt
                 logger.error("TX REJECTED during apply: %s", tx_receipt["logs"])
         _OPEN_TX.set(None)

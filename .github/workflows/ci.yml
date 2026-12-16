@@ -144,6 +144,7 @@ jobs:
           tests/test_varian_b03_native.py
           tests/test_b03_route_held_native.py
           tests/test_b03_bucket_native.py
+          tests/test_b03_judging_native.py
           -p no:asyncio -v
           "
 

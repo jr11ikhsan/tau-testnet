@@ -177,18 +177,81 @@ def rule_change_blocked(clause_for, sender: str, kind: int, timestamp: int, *,
 #   same attribution probes as admission, so one block's reasons stay
 #   inside that share on every validator.
 #
-# The judging evaluation itself is never ceilinged: one evaluation per
-# gated transfer always runs, so a ceiling can lose a reason (the refusal
-# reads as the plain block) but can never change a verdict. The
-# time-based limit is separate and admission-only: sendtx charges gate
-# time to the sender's existing admission estimate bucket, which no
-# consensus path reads.
+# The judging evaluation itself is never ceilinged per transaction: one
+# evaluation per gated transfer always runs, so a ceiling can lose a
+# reason (the refusal reads as the plain block) but can never change a
+# verdict. The time-based limit is separate and admission-only: sendtx
+# charges gate time to the sender's existing admission estimate bucket,
+# which no consensus path reads.
+#
+# Per block, judging is ceilinged by count, for the same reason probes
+# are: a block of many distinct receivers is many distinct clause texts,
+# each judged cold. Measured on this gate (mock counts, native cost
+# model 9.13 ms per evaluation): 1/10/100/500/1,000 distinct receivers
+# in one block cost exactly 1/10/100/500/1,000 judging evaluations,
+# and a refusing block of 1,000 costs 1,320 evaluations in total
+# (1,000 judging + the 320 probes above), about 12 s at the measured
+# cost -- 40% of the 30-second block interval on gate work alone,
+# before the distinct clause builds are counted (the evaluator caches
+# 256 built interpreters and recycles after 500 builds, so a block of
+# 500+ distinct texts also recycles the worker mid-block). The ceiling
+# is 320 judging evaluations per block, the same tenth-of-interval
+# share the probe ceiling takes, so total gate work in one block stays
+# inside 640 evaluations, about a fifth of the interval at the
+# measured cost. It counts gated transfers, not transactions: a
+# 64-leg transaction spends 64. A transfer past the ceiling is not
+# judged at all -- apply defers its transaction, labelled retryable,
+# with no debit, no fee and its sequence unconsumed, so the same
+# transaction judged in a later block reaches the same verdict. No
+# verdict already reached changes, and an ungated recipient is never
+# counted. The trade-off is stated plainly: sustained gated throughput
+# is 320 transfers per block, about 11 per second at a 30-second
+# interval, however many ungated transfers the block could carry; the
+# number is a governance decision, like the rule-transaction budget,
+# and the final value is the maintainer's.
 GATE_TX_EVALUATION_CEILING = 40
 GATE_BLOCK_PROBE_CEILING = 320
+GATE_BLOCK_JUDGING_CEILING = 320
 
 
 class _GateCeilingReached(Exception):
     """Attribution probes hit an evaluation ceiling; the verdict stands."""
+
+
+class GateJudgingDeferred(Exception):
+    """The block's judging ceiling is spent; this transfer was not judged.
+
+    Raised before any evaluation, so deferring it cannot change a
+    verdict: judged in a later block, the same transfer reaches the
+    same result. Apply turns it into a retryable deferral of the whole
+    transaction (no debit, no fee, sequence unconsumed).
+    """
+
+    def __init__(self, ceiling: int, judged: int):
+        super().__init__(
+            f"recipient judging deferred: {judged} gated transfers "
+            f"already judged in this block (ceiling {ceiling})")
+        self.ceiling = int(ceiling)
+        self.judged = int(judged)
+
+
+class GateBlockJudgingBudget:
+    """One block's recipient-gate judging evaluations, counted in block
+    order. `reserve` is called before a gated transfer is judged and
+    raises `GateJudgingDeferred` past the ceiling, before the clause
+    runs. Count-based, so every validator defers at the same transfer.
+    """
+
+    def __init__(self, ceiling: int = GATE_BLOCK_JUDGING_CEILING):
+        self.ceiling = int(ceiling)
+        self.judged = 0
+        self.deferred = 0
+
+    def reserve(self) -> None:
+        if self.judged >= self.ceiling:
+            self.deferred += 1
+            raise GateJudgingDeferred(self.ceiling, self.judged)
+        self.judged += 1
 
 
 class GateEvaluationBudget:
@@ -819,7 +882,8 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
                             hold: int, context: int, pool: str,
                             timeout=_SESSION_DEFAULT,
                             facts: dict = None,
-                            eval_budget: GateEvaluationBudget = None):
+                            eval_budget: GateEvaluationBudget = None,
+                            judging_budget: GateBlockJudgingBudget = None):
     """(blocked, info) for the recipient's clause on one inbound transfer.
 
     `values` is the transfer input map BEFORE the gate overlay; the overlay
@@ -856,6 +920,12 @@ def recipient_clause_blocks(clause_for, recipient: str, values: dict, *,
     body = clause_for(recipient, tau_defs.USER_POLICY_STREAM_INDEX)
     if not body or not clause_is_inbound_capable(body):
         return False, None
+    if judging_budget is not None:
+        # Past the block's judging ceiling this transfer is not judged
+        # at all; the caller defers the transaction retryable. Only a
+        # gated transfer spends the ceiling -- the neutral default
+        # above never does.
+        judging_budget.reserve()
 
     fact_values = {idx: 0 for idx in tau_defs.recipient_fact_indices()}
     for idx, value in (facts or {}).items():
