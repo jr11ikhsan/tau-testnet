@@ -110,6 +110,7 @@ jobs:
           tests/test_reserved_output_native.py
           tests/test_tau_engine_profile_native.py
           tests/test_operations_user_tx_only_native.py
+          tests/test_genericness_b01.py
           tests/test_tau_engine_concurrency.py
           tests/test_tau_speculation.py
           tests/test_tau_preflight.py
