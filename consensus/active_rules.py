@@ -148,3 +148,128 @@ def differential_witness(parts, probes, *, pool="apply"):
 
 def canonical_bytes(view):
     return json.dumps(view, sort_keys=True).encode()
+
+
+# --- vertical slice: apply-origin provenance from canonical blocks --------------
+#
+# Presence is replayed from the canonical block history itself, not from a
+# side journal. An occurrence exists only for a rule_change_request tx that
+# is actually inside a canonical block AND whose apply outcome is executed;
+# a parked, failed, expired or cancelled request is recorded as an outcome
+# row but never becomes presence. The hash-chained journal from the first
+# lane survives only as an anchor: its tip must equal the anchor recomputed
+# from the block-derived occurrences, or the whole answer refuses.
+
+EXECUTED = 1  # consensus.approvals.STATUS_EXECUTED
+
+
+def occurrences_from_blocks(blocks, outcomes):
+    """Apply-origin occurrences for policy set/revoke txs in `blocks`.
+
+    `blocks` are canonical block dicts in height order; `outcomes` maps
+    request_id hex -> approval-book status after apply. Each occurrence
+    carries block hash, tx hash (block.compute_tx_hash), account,
+    sequence, tx position in the block, part, kind and outcome.
+    """
+    from block import compute_tx_hash
+    from consensus.approvals import parse_rule_change_request
+
+    occurrences = []
+    for blk in blocks:
+        header = blk.get("header") or {}
+        height = int(header.get("block_number") or 0)
+        for pos, tx in enumerate(blk.get("transactions") or []):
+            req = parse_rule_change_request(tx) if isinstance(tx, dict) else None
+            if req is None or req.kind not in (
+                    tau_defs.RULE_CHANGE_KIND_SET_POLICY,
+                    tau_defs.RULE_CHANGE_KIND_REVOKE_POLICY):
+                continue
+            rid = req.request_id.hex()
+            occurrences.append({
+                "height": height,
+                "block_hash": blk.get("block_hash") or "",
+                "tx_hash": compute_tx_hash(tx),
+                "tx_position": pos,
+                "account": req.sender_pubkey,
+                "sequence": req.sequence_number,
+                "part": req.part,
+                "kind": req.kind,
+                "action": "set" if req.kind == 1 else "revoke",
+                "body_hash": body_hash(req.body) if req.kind == 1 else "",
+                "request_id": rid,
+                "outcome": outcomes.get(rid),
+            })
+    return occurrences
+
+
+def anchor_of(occurrences):
+    """Hash-chain anchor over executed occurrences only, in block order."""
+    prev = GENESIS_PREV
+    for occ in occurrences:
+        if occ["outcome"] != EXECUTED:
+            continue
+        payload = {k: occ[k] for k in (
+            "height", "block_hash", "tx_hash", "tx_position", "account",
+            "sequence", "part", "action", "body_hash", "request_id")}
+        prev = hashlib.sha256(json.dumps(
+            {"prev": prev, **payload}, sort_keys=True).encode()).hexdigest()
+    return prev
+
+
+def derive_view_from_history(owner, blocks, outcomes, clause_for,
+                             journal_anchor=None):
+    """Presence for `owner` replayed from canonical blocks + outcomes.
+
+    Refuses INCOMPLETE with no positive rows when an occurrence outcome is
+    unknown, when replay disagrees with the canonical-head registry, or
+    when a supplied journal anchor does not match the anchor recomputed
+    from block history (missing/corrupt journal material).
+    """
+    occurrences = occurrences_from_blocks(blocks, outcomes)
+    unknown = [o for o in occurrences if o["outcome"] is None]
+    if unknown:
+        return {"status": "INCOMPLETE", "reason": "outcome_unknown",
+                "owner": owner, "rows": [],
+                "unknown_request_ids": [o["request_id"] for o in unknown]}
+    anchor = anchor_of(occurrences)
+    if journal_anchor is not None and journal_anchor != anchor:
+        return {"status": "INCOMPLETE", "reason": "journal_anchor_mismatch",
+                "owner": owner, "rows": [], "anchor": anchor}
+    replayed = {}
+    for occ in occurrences:
+        if occ["account"] != owner or occ["outcome"] != EXECUTED:
+            continue
+        if occ["action"] == "set":
+            replayed[occ["part"]] = occ
+        else:
+            replayed.pop(occ["part"], None)
+    rows = []
+    for part in range(1, tau_defs.MAX_POLICY_PARTS + 1):
+        head_body = clause_for(owner, tau_defs.policy_part_index(part))
+        occ = replayed.get(part)
+        if head_body is None and occ is None:
+            continue
+        if head_body is None or occ is None \
+                or body_hash(head_body) != occ["body_hash"]:
+            return {"status": "INCOMPLETE", "reason": "replay_head_mismatch",
+                    "owner": owner, "part": part, "rows": []}
+        rows.append({
+            "owner": owner, "part": part, "presence": "present_accepted",
+            "body_hash": occ["body_hash"],
+            "occurrence": {
+                "block_hash": occ["block_hash"], "tx_hash": occ["tx_hash"],
+                "tx_position": occ["tx_position"],
+                "account": occ["account"], "sequence": occ["sequence"],
+                "height": occ["height"], "request_id": occ["request_id"],
+                "outcome": "executed",
+            },
+            "effect": "effect_unknown",
+        })
+    head = blocks[-1] if blocks else {}
+    return {"status": "COMPLETE", "owner": owner, "rows": rows,
+            "anchor": anchor, "occurrences": len(occurrences),
+            "executed": sum(1 for o in occurrences
+                            if o["outcome"] == EXECUTED),
+            "head_hash": head.get("block_hash") or "",
+            "head_height": int((head.get("header") or {})
+                               .get("block_number") or 0)}
